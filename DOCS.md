@@ -1,0 +1,199 @@
+# Discclient Documentation (v0.3)
+
+Single source of truth for Discclient's architecture, authentication, real-time Gateway, REST API commands, server management, daily-driver features, local setup, and roadmap.
+
+---
+
+## 1. Architecture Overview & Folder Structure
+
+Discclient is a desktop Discord text client built with **React + TypeScript + Vite** for the UI and **Rust + Tauri v2** for Discord REST calls, the real-time Gateway WebSocket, window management, and secure credential storage.
+
+### Core Principles
+- **Zero client telemetry:** No analytics, crash reporters, third-party font CDNs, or background tracking.
+- **Credentials stay in Rust:** The frontend never receives or stores the Discord token. Both REST calls (`discord.rs`) and Gateway connections (`gateway.rs`) read the exact same sanitized token from Tauri's managed `SessionState` (backed by `storage.rs`).
+- **Flat, modular structure:** Small set of clearly scoped components and Rust modules—no deep abstraction layers or monolithic files.
+
+### Folder Structure
+
+```text
+Discclient/
+├── index.html                        # Vite HTML shell
+├── package.json                      # Frontend scripts and dependencies
+├── tsconfig.json                     # TypeScript config (app sources)
+├── tsconfig.node.json                # TypeScript config (Vite config)
+├── vite.config.ts                    # Vite dev/build config for Tauri (port 1420)
+├── src/
+│   ├── main.tsx                      # React entry point
+│   ├── App.tsx                       # Root state machine (loading / login / authenticated)
+│   ├── index.css                     # Matte dark theme, CSS variables & 3-pane layout
+│   ├── components/
+│   │   ├── LoginScreen.tsx           # Minimal native welcome screen + discreet token drawer
+│   │   ├── MainShell.tsx             # 3-pane app hub, Gateway state, drafts & view routing
+│   │   ├── ServerRail.tsx            # Home button, collapsible Server Folders & server icons
+│   │   ├── Sidebar.tsx               # Home (Friends + DMs/Groups) or Server text channels + user bar
+│   │   ├── ChatView.tsx              # Rich message renderer (embeds, GIF/video, voice, reactions, stickers, code, pings)
+│   │   ├── MediaLightbox.tsx         # Full-viewport image viewer (zoom, pan, gallery, download, lazy canvas editor)
+│   │   ├── MessageComposer.tsx       # Favorites-first GIF picker, 48px emoji link mode, @mention & /slash, Silent Typing & Format Mode
+│   │   ├── UserProfileModal.tsx      # Discord-style rich user profile modal & right-click UserContextMenu
+│   │   └── FriendsView.tsx           # Online/All/Pending/Blocked tabs, Add Friend, Create Group DM
+│   └── lib/
+│       └── api.ts                    # Typed invoke() wrappers, data types & event listeners
+├── src-tauri/
+│   ├── Cargo.toml                    # Rust crate manifest & dependencies
+│   ├── build.rs                      # Tauri build script
+│   ├── tauri.conf.json               # Window geometry, CSP, build, and bundle config
+│   ├── capabilities/
+│   │   └── default.json              # Tauri v2 main-window capability ACL
+│   ├── icons/                        # Application icons for desktop bundles
+│   └── src/
+│       ├── main.rs                   # Entry point (includes Wayland WebKitGTK DMABUF guard)
+│       ├── lib.rs                    # SessionState, command registration, login WebView handoff & window transitions
+│       ├── auth.rs                   # Token normalization, validation (/users/@me) and avatar URL helpers
+│       ├── storage.rs                # OS keyring + AppData fallback session persistence
+│       ├── discord.rs                # Discord REST v9 client (channels, messages, multipart uploads, GIFs, DMs, friends)
+│       └── gateway.rs                # Discord Gateway v10 WebSocket + user_settings_proto guild_folders decoder
+├── DOCS.md                           # This file
+└── README.md                         # Short repository overview
+```
+
+---
+
+## 2. Authentication, `AppState`, `401` Fix & Session Persistence
+
+### Unified `AppState` & Zero-Overhead Auth (`lib.rs`, `auth.rs`, `discord.rs`)
+1. **Single Shared `AppState`:** Managed in `lib.rs` with:
+   - `session: Arc<RwLock<Option<SessionData>>>` (validated raw token, `DiscordUser`, cookies)
+   - `http: reqwest::Client` (single pooled keep-alive client reused across all auth and REST calls—no per-request client construction)
+   - `message_cache: Arc<RwLock<HashMap<String, Vec<Message>>>>` (in-memory message cache per channel)
+   - `favorite_gifs_cache: Arc<RwLock<Option<Vec<GifResult>>>>` (in-memory favorite GIF cache)
+2. **Load Once at Startup:** `restore_session` reads `storage.rs` **once**, validates via `GET https://discord.com/api/v10/users/@me`, populates `AppState`, and starts the Gateway WebSocket immediately in parallel with `MainShell` rendering. Every REST command in `discord.rs` reads directly from `AppState`—never hitting the OS keyring per request.
+3. **Zero-Flicker Startup Gate (`App.tsx`):** Renders an instant empty dark frame (`.startup-splash`) while `restore_session` runs—never flashing `LoginScreen` unless storage is missing or `/users/@me` returns an explicit **`401 Unauthorized`**. Network errors, timeouts, `403`, and `5xx` responses preserve the saved session and show a **Retry saved session** action.
+4. **Reliable Verified Persistence (`storage.rs`):** Atomically writes sanitized sessions to a `0600` `AppData/session.json` file (temp file + rename + read-back verification) as the primary store and mirrors to the OS keyring when available. On startup, logs `[startup] session file path`, `found/missing`, and `HTTP status from /users/@me`. `logout` clears `AppState`, the Gateway, `session.json`, and the keyring.
+5. **Diagnostics & Token Hygiene:** `auth::normalize_token` strips whitespace, quotes, and accidental `Bot `/`Bearer ` prefixes. Startup logs exact session file path, found/missing state, and `/users/@me` HTTP status without ever printing raw tokens.
+
+### Single-Window Embedded Tauri Login Flow (`auth.rs`, `lib.rs`, `LoginScreen.tsx`)
+- **Minimal Full-Width Sandwich Login UI (`LoginScreen.tsx`):** Deep midnight-blue top/bottom backdrop, pinned header (`Discclient` logo + name left, `v0.2` right), edge-to-edge full-width dark login band featuring **"Welcome to Discclient."**, *"Sign in with Discord to continue."*, and the primary **"Sign in with Discord"** button, plus a discreet **"Token login"** fallback tucked in the bottom-right corner.
+- **Single-Window Discord Login (`start_in_window_discord_login`):**
+  1. `"main"` is created in `lib.rs` `setup()` via `WebviewWindowBuilder::from_config` (`"create": false` in `tauri.conf.json`) with a persistent `AppData/webview-data` profile, a matching Safari/WebKit browser `User-Agent` on Linux WebKitGTK (`Version/17.6 Safari/605.1.15`), and a lightweight `initialization_script` that stays completely inert on Discclient's own pages.
+  2. Clicking **Sign in with Discord** navigates the **same single window** directly to `https://discord.com/login` (zero second tiling window). While on Discord, a discreet floating **"← Back to Discclient"** pill in the top-left lets the user return to Discclient's sandwich login screen at any time (`https://discclient.local/cancel-login`).
+  3. On login redirect to `/channels` or `/app`, the non-invasive script extracts the token (`storageRef` saved before Discord deletes `window.localStorage` → isolated `<iframe>` `localStorage` → `webpackChunkdiscord_app` `getToken()` fallback), shows a dark `"Signing into Discclient…"` transition cover, and hands it to Rust via `https://discclient.local/auth-callback#<source>:<token>` intercepted in `on_navigation`.
+  4. Rust validates via `GET /api/v10/users/@me`, saves to `AppData/session.json` (`0600`) + `AppState`, starts the Gateway, maximizes the single window, and navigates straight back to Discclient's app URL where `restore_session` returns the in-memory validated user in **0 ms** into `MainShell`.
+- **Linux WebKitGTK Environment (`main.rs`):** Sets Wayland rendering guards (`WEBKIT_DISABLE_DMABUF_RENDERER=1`, `WEBKIT_DISABLE_COMPOSITING_MODE=1`) automatically on Wayland compositors so WebKitGTK renders external HTTPS pages cleanly without blank surfaces. Ensure system TLS certificates and GStreamer base/good/bad/libav plugins are installed on Linux.
+- **Single-flight startup check (`App.tsx`):** Uses a module-level `startupRestorePromise` so React `<StrictMode>` never triggers `restore_session` twice in dev mode, rendering `.startup-splash` until that single check completes.
+
+---
+
+## 3. Real-Time Gateway & Server Folders (`gateway.rs`, `ServerRail.tsx`)
+
+- **Endpoint:** `wss://gateway.discord.gg/?v=10&encoding=json` (`Origin: https://discord.com`).
+- **Lifecycle:** `Hello` (op 10) + heartbeat loop, `Identify` (op 2), `Resume` (op 6) with exponential backoff, and cached `ReadySnapshot` in `GatewayManager`.
+- **Server Folders (`guild_folders`):**
+  - Parsed from `READY.user_settings.guild_folders` (JSON) when present, and automatically decoded from `READY.user_settings_proto` (base64 Protobuf `PreloadedUserSettings` field `14` → `GuildFolders.folders` field `1` → `GuildFolder` fields `guild_ids`, `id`, `name`, `color`) on modern Discord accounts.
+  - Also listens to `USER_SETTINGS_PROTO_UPDATE` (`type == 1`) to update folders live.
+  - In `ServerRail.tsx`, folders render as a compact 2×2 mini-icon grid when collapsed (with optional Discord folder color tint and active edge indicator if a contained server is selected) and expand vertically with a collapse folder header when clicked.
+- **Custom Guild Emojis:** Parsed from `READY.guilds[i].emojis` so server emojis populate the Emoji Picker and `:emoji:` autocomplete automatically.
+
+---
+
+## 4. Rich Chat, Discord-Style GIF Picker, Autocomplete & Media Lightbox
+
+- **Favorites-First GIF Picker & Hover-to-Favorite (`MessageComposer.tsx`, `ChatView.tsx`, `MainShell.tsx`, `discord.rs`):**
+  - **Opens Directly in Favorites:** Pre-warmed in `MainShell` once connected so clicking **GIF** opens your real Discord favorites immediately (sorted newest-first, with local filtering and a one-click **Search GIFs** button to search new/trending GIFs).
+  - **Real Discord Favorites & Star Toggle:** Decodes `GET /api/v9/users/@me/settings-proto/2` (`FrecencyUserSettings` field `2` → `FavoriteGIFs` map with `format`, `src`, `width`, `height`, `order`, normalizing protocol-relative `//...` URLs and unblocking HTTPS media domains in `tauri.conf.json`). Hovering any GIF inside chat messages or inside the picker exposes a `☆`/`★` star toggle that updates `PATCH /users/@me/settings-proto/2` via `mutate_favorite_gifs_proto` while preserving all other protobuf fields intact.
+  - **Viewport-Aware Fast Previews:** Uses `IntersectionObserver` per tile so only visible tiles mount media (`<video preload="metadata">` paused on frame 0 `#t=0.01`, playing strictly on hover; `loading="lazy" decoding="async"` for images), preventing UI freezes even with 135+ favorites.
+- **Rich Message Rendering (`ChatView.tsx`, `discord.rs`, `gateway.rs`):**
+  - **GIFs & Videos:** `gifv` / `video` embeds, `.mp4`/`.webm`/`.mov` attachments, and standalone `.gif`/`.gifv` links render as viewport-aware inline muted looping players (`IntersectionObserver`), hiding redundant bare unfurled URLs.
+  - **Mentions & Pings:** Styled pill chips for `@user`, `@role` (using real guild role color), `#channel`, `@everyone`, and `@here`, plus a warm left-accent highlight on messages pinging the current user.
+  - **Embeds, Stickers, Reactions & Code:** Rich embed cards (color bar, author, title, Markdown description, inline/block fields, thumbnail/image, footer), interactive reaction chips synced live via `MESSAGE_REACTION_ADD`/`REMOVE` + `toggle_reaction`, stickers, file attachment download cards, masked links, headings, and syntax-highlighted fenced code blocks with one-click Copy.
+  - **Voice Messages:** Detects Discord voice attachments (`flags & 8192` or `waveform` + `duration_secs`) and renders an inline player with decoded base64 waveform bars, play/pause, clickable scrubber, and duration readout.
+- **`@mention` & `/` Slash Command Autocomplete (`MessageComposer.tsx`, `discord.rs`):**
+  - Typing `@` filters channel/DM members, server roles (with color dots), and `@everyone`/`@here` (`↑`/`↓` + `Tab`/`Enter` inserts `<@id>` / `<@&role_id>`).
+  - Typing `/` lazily fetches and caches guild/DM application commands (`GET /guilds/{id}/application-command-index`), groups them by bot/app alongside Discclient shortcuts (`/shrug`, `/tableflip`, `/clear`, etc.), and opens an inline runner bar that executes `POST /interactions` (`invoke_slash_command`).
+  - **Emoji Picker 48px Image-Link Mode (`MessageComposer.tsx`, `ChatView.tsx`):** Groups custom emojis into **This Server** and **Other Servers** with a **Link 48px / Native** toggle (persisted in `localStorage`). Same-server static emojis always send native `<:name:id>` markup; when **Link 48px** is active, external-server and animated emojis insert a clean masked 48px Discord CDN image link (`[\u200b](https://cdn.discordapp.com/emojis/<id>.webp|gif?size=48&quality=lossless)`), rendered cleanly at 44px inline in `ChatView` without duplicate embeds.
+  - Preserves **Visual Formatting Mode (`Aa`)**, live preview, right-click context menu, per-channel drafts, and multipart file uploads.
+- **Full-Viewport Image Lightbox & Lazy Quick Editor (`MediaLightbox.tsx`, `lib.rs`):**
+  - Clicking any chat or embed image opens the lightbox with smooth wheel/`+`/`-`/double-click zoom, click-drag pan, `←`/`→` multi-image gallery navigation, **Download** (via `download_media_file` into `Downloads`), **Open original**, and `Esc`/backdrop close.
+  - Optional lazy-loaded **Edit** canvas mode supports **Rotate 90°**, **Crop**, **Draw/Annotate** (color swatches, brush size, Undo), **Reset**, **Copy**, and **Save Copy**.
+
+---
+
+## 5. v0.3 Daily-Driver Features
+
+- **Rich User Profiles (`UserProfileModal.tsx`, `discord.rs`):** Clicking any user's avatar/name (in chat, DMs, Friends, or your own user bar) fetches `GET /api/v9/users/{id}/profile?with_mutual_guilds=true&with_mutual_friends_count=true` (falling back to `GET /users/{id}` + `public_flags` badge decoding) and renders banner/accent color, avatar + presence dot, pronouns, badges, Markdown bio, account creation date (decoded from the Discord snowflake), live activities/custom status from Gateway presences, mutual friends/servers, and quick actions.
+- **User Right-Click Context Menu (`UserProfileModal.tsx`):** Right-clicking any user opens a clamped native-style menu with **Profile**, **Message**, **Mention**, **Add/Remove Friend**, **Copy Username**, **Copy User ID**, and **Copy Avatar URL**.
+- **Typing Indicator & Silent Typing Toggle (`MessageComposer.tsx`, `ChatView.tsx`, `gateway.rs`):** Displays live `TYPING_START` status (`"Alice is typing…"`) above the composer. A toggle button next to the composer controls lets you turn **Silent Typing ON** (persisted in `localStorage`) so Discclient sends zero `POST /channels/{id}/typing` requests while you type.
+- **Loading Skeletons:** Shimmer skeletons render in `ServerRail`, `Sidebar`, `FriendsView`, and `ChatView` while `READY` / channel history loads so the UI never looks broken or empty.
+- **Read State Sync (`ACK`) & Delivery Status:** Syncs your own `read_state` (`READY.read_state` + `MESSAGE_ACK` + `POST /channels/{id}/messages/{id}/ack`) for cross-device unread/mention badges, plus displays a delivery check (`✓`) on your confirmed messages. *(Note: Discord does not expose whether other users have read your messages on its servers.)*
+- **Multi-Account Switcher (`storage.rs`, `lib.rs`, `Sidebar.tsx`):** Saves accounts in `0600` `AppData/accounts.json` (never exposing tokens to the frontend). Clicking the bottom-left user bar opens the Account Switcher popover to switch instantly, add another account via single-window Discord login or token, or forget a saved account.
+- **Server Management & Drag-and-Drop Folders (`ServerRail.tsx`, `discord.rs`):** Drag any server smoothly to reorder (`before`/`after` drop bar), drop a server onto another server to get prompted to create a new Server Folder (with name & color), or drop it straight onto an existing folder (collapsed or expanded) to add it immediately. Right-clicking any server opens the full Discord-style menu (**Mark As Read**, **Invite to Server**, **Open in New Tab**, **Mute Server** timed submenu, **Notification Settings**, **Hide Muted Channels**, **Show All Channels**, **Edit Server Profile**, **Move to…**, **Add/Remove Favorites**, **Leave Server**, **Copy Server Info**) — synced via `PATCH /users/@me/settings-proto/1` and `PATCH /users/@me/guilds/{id}/settings`.
+- **Pinned DMs/Groups, Dedicated Favorites Tab & Home Navigation (`Sidebar.tsx`, `MainShell.tsx`):** Pin any 1-on-1 DM or Group DM to the top of the sidebar (`PINNED` section), star Servers, Groups, and DMs into a dedicated **★ Favorites** rail tab and hub view, and use the Discord-style Home top navigation (**Find or start a conversation** / `Ctrl+K` Quick Switcher, **Friends**, and **Message Requests**).
+- **Full User & DM Context Menu (`UserProfileModal.tsx`, `discord.rs`):** Right-clicking any user or DM provides **Mark As Read**, **Pin/Unpin**, **Open in New Tab**, **Profile**, **Start Call** (v0.4 notice), **Add Note** (`PUT /users/@me/notes/{id}`), **Add Friend Nickname**, **Close DM / Leave Group**, **Invite to Server**, **Add/Remove Friend**, **Ignore**, **Block**, **Mute**, **Add/Remove Favorites**, **Copy User ID**, and **Copy Channel ID**.
+- **Browser-Style Tab System (`MainShell.tsx`):** Multi-tab bar across the top of the workspace supporting drag-to-reorder, middle-click or `Ctrl+Click` to open any server/channel/DM in a new tab, **`+`** / `Ctrl+T` new tab Quick Switcher, `Ctrl+W` close tab, `Ctrl+Tab` cycling, and per-tab unread/mention badges.
+- **Stickers (Rendering + Sending) & Playable Clip Embeds (`ChatView.tsx`, `MessageComposer.tsx`, `discord.rs`, `tauri.conf.json`):**
+  - Renders PNG, APNG, GIF (with automatic CDN fallback), and official Discord **Lottie JSON** stickers (`format_type == 3`, fetched via cached Rust proxy `get_sticker_lottie` and rendered with `lottie-web`).
+  - Dedicated searchable **Sticker Picker** in the composer covering **This Server**, **Other Servers**, and official **Discord Sticker Packs** (`GET /sticker-packs`), sending natively via `send_sticker` (`sticker_ids`) with clean image-link fallback for external non-Nitro server stickers.
+  - Playable click-to-play **Clip Embed Cards** for **Medal.tv**, **TikTok**, **YouTube / Shorts**, **Streamable**, **Twitch**, and direct video streams — renders a crisp poster thumbnail with provider badge & Play button first, then mounts either native `<video controls autoPlay>` or a sandboxed inline `<iframe>` (`frame-src 'self' https:`) with an "Open original" shortcut.
+- **Fast-Boot, `zlib-stream` Compression & Instant Switching (`gateway.rs`, `storage.rs`, `lib.rs`, `Sidebar.tsx`, `ChatView.tsx`):**
+  - Connects to `wss://gateway.discord.gg/?v=9&encoding=json&compress=zlib-stream` using `flate2` streaming decompression (shrinking `READY` payloads by ~80–85%).
+  - Persists per-account `AppData/ready_cache_<user_id>.json` (`0600`) and cached `DiscordUser` in `session.json` so startup renders your servers, folders, DMs, and friends in ~20 ms while `zlib-stream` Gateway and `/users/@me` validation run in parallel (emitting `session-expired` only on explicit `401`).
+  - Hovering any DM or channel for 95 ms silently prefetches messages via `prefetch_channel_messages` (deduped in Rust), top 2 pinned/recent DMs pre-warm after `READY`, recently synced channels skip redundant fetches while Gateway is connected, and `get_user_profile` caches profiles in memory for 5 minutes.
+  - Message search hits outside loaded history jump seamlessly via `get_messages_around` (`GET /channels/{id}/messages?around={id}`), and a bottom-right floating toast + tactile press animations confirm every click immediately.
+- **Show Hidden Channels (`discord.rs`, `gateway.rs`, `Sidebar.tsx`, `ChatView.tsx`):** Computes `VIEW_CHANNEL` (`1 << 10`) permissions per channel from `owner_id`, `READY.merged_members` roles, `ADMINISTRATOR` (`1 << 3`), and channel `permission_overwrites`. Restricted channels appear with a `🔒` icon and a server-header toggle; clicking one shows its name, topic (if available), and a clean restricted placeholder without making `403` message requests.
+- **Pings, Unreads & Native Desktop Notifications (`MainShell.tsx`, `lib.rs`):** Renders unread pills and red mention badges on servers, folders, channels, and DMs, and dispatches native OS notifications (`notify-send` on Linux, `osascript` on macOS, PowerShell toast on Windows) on incoming DMs or pings in unmuted channels when unfocused or on another channel.
+- **Message Search & Jump Controls (`ChatView.tsx`, `discord.rs`):** Header **🔍 Search** (`Ctrl+F`) queries Discord's `/messages/search` API with instant local history fallback and jump-to-message highlighting, paired with **↑ Top** and a floating **↓ Jump to Present** pill when scrolled up.
+
+---
+
+## 6. Tauri Commands Reference
+
+| Command | Arguments | Return |
+| :--- | :--- | :--- |
+| `restore_session` | *(none)* | `DiscordUser \| null` |
+| `start_in_window_discord_login` | *(none)* | `void` (navigates single window to Discord login) |
+| `login_with_token` | `{ token }` | `DiscordUser` |
+| `logout` | *(none)* | `void` |
+| `list_saved_accounts` / `switch_account` / `start_add_account_login` / `remove_saved_account` | `{ userId? }` | `SavedAccountSummary[]` / `DiscordUser` / `void` |
+| `start_gateway` / `stop_gateway` | *(none)* | `ReadySnapshot \| null` / `void` |
+| `get_guild_channels` | `{ guildId }` | `ChannelSummary[]` |
+| `get_messages` / `get_cached_messages` / `prefetch_channel_messages` / `get_messages_around` | `{ channelId, [before / aroundId] }` | `Message[]` / `void` |
+| `send_message` | `{ channelId, content, replyToMessageId }` | `Message` |
+| `send_message_with_files` | `{ channelId, content, replyToMessageId, files }` | `Message` |
+| `edit_message` / `delete_message` | `{ channelId, messageId, [content] }` | `Message` / `void` |
+| `send_friend_request` / `accept_friend_request` / `remove_relationship` | `{ username }` / `{ userId }` | `void` |
+| `open_dm` / `create_group_dm` | `{ recipientId }` / `{ recipientIds }` | `DmChannel` |
+| `get_favorite_gifs` / `search_gifs` / `toggle_favorite_gif` | `{ forceRefresh }` / `{ query, apiKey }` / `{ gif, favorite }` | `GifResult[]` |
+| `get_sticker_packs` / `get_sticker_lottie` / `send_sticker` | `{ stickerId? }` / `{ channelId, stickerId, replyToMessageId? }` | `StickerPack[]` / `string` / `Message` |
+| `toggle_reaction` | `{ channelId, messageId, emojiName, emojiId, add }` | `void` |
+| `get_application_commands` | `{ guildId, channelId }` | `ApplicationCommand[]` |
+| `invoke_slash_command` | `{ channelId, guildId, commandId, applicationId, version, name, options }` | `void` |
+| `download_media_file` | `{ url?, dataBase64?, filename }` | `string` (saved file path) |
+| `get_user_profile` | `{ userId, guildId? }` | `UserProfile` |
+| `send_typing` / `ack_message` | `{ channelId, [messageId] }` | `void` |
+| `search_messages` | `{ guildId?, channelId, query }` | `Message[]` |
+| `set_guild_muted` / `update_guild_settings` / `save_guild_folders` | `{ guildId, ... }` / `{ folders }` | `void` |
+| `set_user_note` / `close_dm_channel` / `block_user` / `set_dm_muted` | `{ userId / channelId, ... }` | `void` |
+| `create_channel_invite` / `update_guild_nickname` / `leave_guild` | `{ channelId / guildId, ... }` | `string` / `void` |
+| `send_desktop_notification` | `{ title, body }` | `void` |
+
+---
+
+## 7. Running, Building & Testing Locally
+
+```bash
+# Install dependencies and run in development mode:
+npm install
+npm run tauri dev
+
+# Verification & production build:
+npm run build
+cargo test --manifest-path src-tauri/Cargo.toml
+npm run tauri build
+```
+
+---
+
+## 8. Next Steps (v0.4)
+
+- Member list sidebar for servers.
+- Voice & video calls (WebRTC / Discord Voice Gateway) + screen sharing.
+- Settings panel & customizable CSS variable themes.

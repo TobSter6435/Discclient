@@ -1,0 +1,818 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen, UnlistenFn } from "@tauri-apps/api/event";
+
+export interface DiscordUser {
+  id: string;
+  username: string;
+  global_name: string | null;
+  discriminator: string;
+  avatar: string | null;
+  avatar_url: string;
+}
+
+export interface UserSummary {
+  id: string;
+  username: string;
+  global_name: string | null;
+  discriminator: string;
+  avatar_url: string;
+}
+
+export interface SavedAccountSummary {
+  id: string;
+  username: string;
+  global_name: string | null;
+  discriminator: string;
+  avatar_url: string;
+}
+
+export interface UserBadge {
+  id: string;
+  description: string;
+  icon_url: string;
+}
+
+export interface MutualGuild {
+  id: string;
+  nick: string | null;
+}
+
+export interface UserProfile {
+  user: UserSummary;
+  banner_url: string | null;
+  accent_color: number | null;
+  bio: string | null;
+  pronouns: string | null;
+  badges: UserBadge[];
+  mutual_friends_count: number | null;
+  mutual_guilds: MutualGuild[];
+  premium_since: string | null;
+}
+
+export interface UserActivity {
+  name: string;
+  /** 0 = Playing, 1 = Streaming, 2 = Listening, 3 = Watching, 4 = Custom Status, 5 = Competing */
+  kind: number;
+  state: string | null;
+  details: string | null;
+  emoji: string | null;
+}
+
+export interface ReadStateEntry {
+  channel_id: string;
+  last_message_id: string | null;
+  mention_count: number;
+}
+
+export interface CustomEmoji {
+  id: string;
+  name: string;
+  animated: boolean;
+  guild_id: string;
+  url: string;
+}
+
+export interface ChannelSummary {
+  id: string;
+  guild_id: string | null;
+  name: string;
+  /** 0 = text, 4 = category, 5 = announcement */
+  kind: number;
+  parent_id: string | null;
+  position: number;
+  topic: string | null;
+  can_view: boolean;
+  last_message_id?: string | null;
+}
+
+export interface GuildRole {
+  id: string;
+  name: string;
+  color: number;
+  position: number;
+  mentionable: boolean;
+}
+
+export interface GuildSticker {
+  id: string;
+  name: string;
+  description: string | null;
+  tags: string | null;
+  /** 1 = PNG, 2 = APNG, 3 = LOTTIE, 4 = GIF */
+  format_type: number;
+  guild_id: string | null;
+  pack_id: string | null;
+  url: string;
+}
+
+export interface StickerPack {
+  id: string;
+  name: string;
+  stickers: GuildSticker[];
+}
+
+export interface GuildSummary {
+  id: string;
+  name: string;
+  icon_url: string | null;
+  channels: ChannelSummary[];
+  emojis: CustomEmoji[];
+  roles: GuildRole[];
+  stickers?: GuildSticker[];
+}
+
+export interface GuildFolder {
+  id: string | null;
+  name: string | null;
+  color: number | null;
+  guild_ids: string[];
+}
+
+export interface DmChannel {
+  id: string;
+  /** 1 = 1-on-1 DM, 3 = Group DM */
+  kind: number;
+  name: string | null;
+  icon_url: string | null;
+  recipients: UserSummary[];
+  last_message_id: string | null;
+  is_message_request?: boolean;
+}
+
+export interface GuildNotificationSettings {
+  guild_id: string;
+  muted: boolean;
+  /** 0 = All Messages, 1 = Only @mentions, 2 = Nothing */
+  message_notifications: number;
+  hide_muted_channels: boolean;
+}
+
+export interface Relationship {
+  id: string;
+  /** 1 = Friend, 2 = Blocked, 3 = Incoming, 4 = Outgoing */
+  kind: number;
+  user: UserSummary;
+}
+
+export interface Attachment {
+  id: string;
+  filename: string;
+  url: string;
+  content_type: string | null;
+  size: number;
+  width?: number | null;
+  height?: number | null;
+  duration_secs?: number | null;
+  waveform?: string | null;
+  flags?: number;
+}
+
+export interface EmbedAuthor {
+  name: string;
+  url: string | null;
+  icon_url: string | null;
+}
+
+export interface EmbedField {
+  name: string;
+  value: string;
+  inline: boolean;
+}
+
+export interface EmbedMedia {
+  url: string;
+  proxy_url: string | null;
+  width: number | null;
+  height: number | null;
+}
+
+export interface EmbedFooter {
+  text: string;
+  icon_url: string | null;
+}
+
+export interface MessageEmbed {
+  kind: string;
+  title: string | null;
+  description: string | null;
+  url: string | null;
+  color: number | null;
+  provider_name?: string | null;
+  author: EmbedAuthor | null;
+  thumbnail: EmbedMedia | null;
+  image: EmbedMedia | null;
+  video: EmbedMedia | null;
+  footer: EmbedFooter | null;
+  fields: EmbedField[];
+}
+
+export interface MessageReaction {
+  emoji_id: string | null;
+  emoji_name: string;
+  emoji_animated: boolean;
+  count: number;
+  me: boolean;
+}
+
+export interface MessageSticker {
+  id: string;
+  name: string;
+  format_type: number;
+  url: string;
+}
+
+export interface ReferencedMessage {
+  id: string;
+  author_name: string;
+  author_avatar_url: string;
+  content: string;
+}
+
+export interface Message {
+  id: string;
+  channel_id: string;
+  guild_id: string | null;
+  author: UserSummary;
+  content: string;
+  timestamp: string;
+  edited_timestamp: string | null;
+  flags?: number;
+  mention_everyone?: boolean;
+  mentions?: UserSummary[];
+  mention_roles?: string[];
+  attachments: Attachment[];
+  embeds?: MessageEmbed[];
+  reactions?: MessageReaction[];
+  stickers?: MessageSticker[];
+  referenced_message: ReferencedMessage | null;
+  /** Local-only flag for optimistic messages before Discord confirms delivery. */
+  pending?: boolean;
+}
+
+export interface MessageUpdate {
+  id: string;
+  channel_id: string;
+  content: string | null;
+  edited_timestamp: string | null;
+  embeds?: MessageEmbed[] | null;
+}
+
+export interface UploadFile {
+  filename: string;
+  content_type: string | null;
+  data_base64: string;
+}
+
+export interface GifResult {
+  id: string;
+  title: string;
+  preview_url: string;
+  static_preview_url?: string | null;
+  send_url: string;
+  is_video: boolean;
+  width?: number | null;
+  height?: number | null;
+  order?: number | null;
+  format?: number | null;
+}
+
+export interface ApplicationCommandOption {
+  name: string;
+  description: string;
+  kind: number;
+  required: boolean;
+}
+
+export interface ApplicationCommand {
+  id: string;
+  application_id: string;
+  application_name: string;
+  name: string;
+  description: string;
+  version: string;
+  options: ApplicationCommandOption[];
+}
+
+export interface SlashCommandOptionInput {
+  name: string;
+  kind: number;
+  value: string;
+}
+
+export interface ReadySnapshot {
+  guilds: GuildSummary[];
+  guild_folders: GuildFolder[];
+  private_channels: DmChannel[];
+  relationships: Relationship[];
+  presences: Record<string, string>;
+  activities: Record<string, UserActivity[]>;
+  read_states: ReadStateEntry[];
+  muted_guilds: string[];
+  guild_settings?: Record<string, GuildNotificationSettings>;
+  notes?: Record<string, string>;
+}
+
+export type GatewayEvent =
+  | { type: "status"; state: string; message: string | null }
+  | ({ type: "ready" } & ReadySnapshot)
+  | { type: "guild_folders_update"; guild_folders: GuildFolder[] }
+  | { type: "message_create"; message: Message }
+  | { type: "message_update"; update: MessageUpdate }
+  | {
+      type: "message_delete";
+      id: string;
+      channel_id: string;
+      guild_id: string | null;
+    }
+  | {
+      type: "channel_create";
+      dm: DmChannel | null;
+      guild_channel: ChannelSummary | null;
+    }
+  | { type: "channel_delete"; id: string; guild_id: string | null }
+  | { type: "relationship_add"; relationship: Relationship }
+  | { type: "relationship_remove"; id: string }
+  | {
+      type: "presence_update";
+      user_id: string;
+      status: string;
+      activities: UserActivity[];
+    }
+  | {
+      type: "reaction_update";
+      channel_id: string;
+      message_id: string;
+      user_id: string;
+      emoji_id: string | null;
+      emoji_name: string;
+      emoji_animated: boolean;
+      added: boolean;
+    }
+  | {
+      type: "typing_start";
+      channel_id: string;
+      user_id: string;
+      timestamp: number;
+    }
+  | {
+      type: "message_ack";
+      channel_id: string;
+      message_id: string;
+    }
+  | {
+      type: "guild_muted_update";
+      guild_id: string;
+      muted: boolean;
+    }
+  | {
+      type: "guild_settings_update";
+      settings: GuildNotificationSettings;
+    }
+  | {
+      type: "guild_delete";
+      id: string;
+    }
+  | {
+      type: "note_update";
+      user_id: string;
+      note: string;
+    };
+
+export type AuthErrorKind =
+  | "empty_token"
+  | "invalid_token"
+  | "network"
+  | "storage"
+  | "unknown";
+
+export interface AuthError {
+  kind: AuthErrorKind;
+  message: string;
+}
+
+const KNOWN_ERROR_KINDS: ReadonlySet<string> = new Set([
+  "empty_token",
+  "invalid_token",
+  "network",
+  "storage",
+]);
+
+export function parseAuthError(error: unknown): AuthError {
+  if (typeof error === "object" && error !== null) {
+    const candidate = error as { kind?: unknown; message?: unknown };
+    if (
+      typeof candidate.kind === "string" &&
+      KNOWN_ERROR_KINDS.has(candidate.kind) &&
+      typeof candidate.message === "string"
+    ) {
+      return {
+        kind: candidate.kind as AuthErrorKind,
+        message: candidate.message,
+      };
+    }
+    if (typeof candidate.message === "string") {
+      return { kind: "unknown", message: candidate.message };
+    }
+  }
+
+  if (typeof error === "string" && error.trim().length > 0) {
+    return { kind: "unknown", message: error };
+  }
+
+  return {
+    kind: "unknown",
+    message: "An unexpected error occurred. Please try again.",
+  };
+}
+
+export function formatError(error: unknown): string {
+  return parseAuthError(error).message;
+}
+
+export function displayNameOf(user: {
+  username: string;
+  global_name: string | null;
+}): string {
+  return user.global_name ?? user.username;
+}
+
+export function handleOf(user: {
+  username: string;
+  discriminator: string;
+}): string {
+  return user.discriminator === "0"
+    ? `@${user.username}`
+    : `${user.username}#${user.discriminator}`;
+}
+
+export function formatDmTitle(dm: DmChannel): string {
+  if (dm.name && dm.name.trim().length > 0) return dm.name;
+  if (dm.recipients.length === 0) return "Direct Message";
+  return dm.recipients.map(displayNameOf).join(", ");
+}
+
+export function getDmAvatar(dm: DmChannel): string | null {
+  if (dm.icon_url) return dm.icon_url;
+  if (dm.kind === 1 && dm.recipients[0]) return dm.recipients[0].avatar_url;
+  return null;
+}
+
+export function snowflakeCreatedAt(snowflake: string): Date | null {
+  try {
+    const ms = Number((BigInt(snowflake) >> 22n) + 1420070400000n);
+    const d = new Date(ms);
+    return Number.isNaN(d.getTime()) ? null : d;
+  } catch {
+    return null;
+  }
+}
+
+export function isSnowflakeNewer(
+  latest: string | null | undefined,
+  read: string | null | undefined
+): boolean {
+  if (!latest) return false;
+  if (!read) return true;
+  try {
+    return BigInt(latest) > BigInt(read);
+  } catch {
+    return false;
+  }
+}
+
+// --- Auth & session commands ---
+
+export function restoreSession(): Promise<DiscordUser | null> {
+  return invoke<DiscordUser | null>("restore_session");
+}
+
+export function startInWindowDiscordLogin(): Promise<void> {
+  return invoke<void>("start_in_window_discord_login");
+}
+
+export function loginWithToken(token: string): Promise<DiscordUser> {
+  return invoke<DiscordUser>("login_with_token", { token });
+}
+
+export function logout(): Promise<void> {
+  return invoke<void>("logout");
+}
+
+export function listSavedAccounts(): Promise<SavedAccountSummary[]> {
+  return invoke<SavedAccountSummary[]>("list_saved_accounts");
+}
+
+export function switchAccount(userId: string): Promise<DiscordUser> {
+  return invoke<DiscordUser>("switch_account", { userId });
+}
+
+export function startAddAccountLogin(): Promise<void> {
+  return invoke<void>("start_add_account_login");
+}
+
+export function removeSavedAccount(
+  userId: string
+): Promise<SavedAccountSummary[]> {
+  return invoke<SavedAccountSummary[]>("remove_saved_account", { userId });
+}
+
+// --- Gateway & Discord REST commands ---
+
+export function startGateway(): Promise<ReadySnapshot | null> {
+  return invoke<ReadySnapshot | null>("start_gateway");
+}
+
+export function stopGateway(): Promise<void> {
+  return invoke<void>("stop_gateway");
+}
+
+export function onGatewayEvent(
+  handler: (event: GatewayEvent) => void
+): Promise<UnlistenFn> {
+  return listen<GatewayEvent>("gateway-event", (evt) => handler(evt.payload));
+}
+
+export function onSessionExpired(handler: () => void): Promise<UnlistenFn> {
+  return listen("session-expired", () => handler());
+}
+
+export function getGuildChannels(guildId: string): Promise<ChannelSummary[]> {
+  return invoke<ChannelSummary[]>("get_guild_channels", { guildId });
+}
+
+export function getMessages(
+  channelId: string,
+  before?: string | null
+): Promise<Message[]> {
+  return invoke<Message[]>("get_messages", {
+    channelId,
+    before: before ?? null,
+  });
+}
+
+export function getCachedMessages(channelId: string): Promise<Message[] | null> {
+  return invoke<Message[] | null>("get_cached_messages", { channelId });
+}
+
+export function prefetchChannelMessages(channelId: string): Promise<void> {
+  return invoke<void>("prefetch_channel_messages", { channelId });
+}
+
+export function getMessagesAround(
+  channelId: string,
+  aroundId: string
+): Promise<Message[]> {
+  return invoke<Message[]>("get_messages_around", { channelId, aroundId });
+}
+
+export function sendMessage(
+  channelId: string,
+  content: string,
+  replyToMessageId?: string | null
+): Promise<Message> {
+  return invoke<Message>("send_message", {
+    channelId,
+    content,
+    replyToMessageId: replyToMessageId ?? null,
+  });
+}
+
+export function sendMessageWithFiles(
+  channelId: string,
+  content: string,
+  files: UploadFile[],
+  replyToMessageId?: string | null
+): Promise<Message> {
+  return invoke<Message>("send_message_with_files", {
+    channelId,
+    content,
+    replyToMessageId: replyToMessageId ?? null,
+    files,
+  });
+}
+
+export function editMessage(
+  channelId: string,
+  messageId: string,
+  content: string
+): Promise<Message> {
+  return invoke<Message>("edit_message", { channelId, messageId, content });
+}
+
+export function deleteMessage(
+  channelId: string,
+  messageId: string
+): Promise<void> {
+  return invoke<void>("delete_message", { channelId, messageId });
+}
+
+export function sendFriendRequest(username: string): Promise<void> {
+  return invoke<void>("send_friend_request", { username });
+}
+
+export function acceptFriendRequest(userId: string): Promise<void> {
+  return invoke<void>("accept_friend_request", { userId });
+}
+
+export function removeRelationship(userId: string): Promise<void> {
+  return invoke<void>("remove_relationship", { userId });
+}
+
+export function openDm(recipientId: string): Promise<DmChannel> {
+  return invoke<DmChannel>("open_dm", { recipientId });
+}
+
+export function createGroupDm(recipientIds: string[]): Promise<DmChannel> {
+  return invoke<DmChannel>("create_group_dm", { recipientIds });
+}
+
+export function getFavoriteGifs(forceRefresh = false): Promise<GifResult[]> {
+  return invoke<GifResult[]>("get_favorite_gifs", { forceRefresh });
+}
+
+export function searchGifs(
+  query?: string | null,
+  apiKey?: string | null
+): Promise<GifResult[]> {
+  return invoke<GifResult[]>("search_gifs", {
+    query: query ?? null,
+    apiKey: apiKey ?? null,
+  });
+}
+
+export function toggleFavoriteGif(
+  gif: GifResult,
+  favorite: boolean
+): Promise<GifResult[]> {
+  return invoke<GifResult[]>("toggle_favorite_gif", { gif, favorite });
+}
+
+export function getStickerPacks(): Promise<StickerPack[]> {
+  return invoke<StickerPack[]>("get_sticker_packs");
+}
+
+export function getStickerLottie(stickerId: string): Promise<string> {
+  return invoke<string>("get_sticker_lottie", { stickerId });
+}
+
+export function sendSticker(
+  channelId: string,
+  stickerId: string,
+  replyToMessageId?: string | null
+): Promise<Message> {
+  return invoke<Message>("send_sticker", {
+    channelId,
+    stickerId,
+    replyToMessageId: replyToMessageId ?? null,
+  });
+}
+
+export function toggleReaction(
+  channelId: string,
+  messageId: string,
+  emojiName: string,
+  emojiId: string | null,
+  add: boolean
+): Promise<void> {
+  return invoke<void>("toggle_reaction", {
+    channelId,
+    messageId,
+    emojiName,
+    emojiId,
+    add,
+  });
+}
+
+export function getApplicationCommands(
+  guildId: string | null,
+  channelId: string
+): Promise<ApplicationCommand[]> {
+  return invoke<ApplicationCommand[]>("get_application_commands", {
+    guildId,
+    channelId,
+  });
+}
+
+export function invokeSlashCommand(params: {
+  channelId: string;
+  guildId: string | null;
+  commandId: string;
+  applicationId: string;
+  version: string;
+  name: string;
+  options: SlashCommandOptionInput[];
+}): Promise<void> {
+  return invoke<void>("invoke_slash_command", params);
+}
+
+export function downloadMediaFile(params: {
+  url?: string | null;
+  dataBase64?: string | null;
+  filename: string;
+}): Promise<string> {
+  return invoke<string>("download_media_file", {
+    url: params.url ?? null,
+    dataBase64: params.dataBase64 ?? null,
+    filename: params.filename,
+  });
+}
+
+// --- v0.3: Profiles, Typing, Read ACK, Search, Server Management & Notifications ---
+
+export function getUserProfile(
+  userId: string,
+  guildId?: string | null
+): Promise<UserProfile> {
+  return invoke<UserProfile>("get_user_profile", {
+    userId,
+    guildId: guildId ?? null,
+  });
+}
+
+export function sendTyping(channelId: string): Promise<void> {
+  return invoke<void>("send_typing", { channelId });
+}
+
+export function ackMessage(
+  channelId: string,
+  messageId: string
+): Promise<void> {
+  return invoke<void>("ack_message", { channelId, messageId });
+}
+
+export function searchMessages(
+  guildId: string | null,
+  channelId: string,
+  query: string
+): Promise<Message[]> {
+  return invoke<Message[]>("search_messages", {
+    guildId,
+    channelId,
+    query,
+  });
+}
+
+export function setGuildMuted(
+  guildId: string,
+  muted: boolean
+): Promise<void> {
+  return invoke<void>("set_guild_muted", { guildId, muted });
+}
+
+export function updateGuildSettings(params: {
+  guildId: string;
+  muted?: boolean | null;
+  muteSeconds?: number | null;
+  messageNotifications?: number | null;
+  hideMutedChannels?: boolean | null;
+}): Promise<void> {
+  return invoke<void>("update_guild_settings", {
+    guildId: params.guildId,
+    muted: params.muted ?? null,
+    muteSeconds: params.muteSeconds ?? null,
+    messageNotifications: params.messageNotifications ?? null,
+    hideMutedChannels: params.hideMutedChannels ?? null,
+  });
+}
+
+export function setUserNote(userId: string, note: string): Promise<void> {
+  return invoke<void>("set_user_note", { userId, note });
+}
+
+export function closeDmChannel(channelId: string): Promise<void> {
+  return invoke<void>("close_dm_channel", { channelId });
+}
+
+export function blockUser(userId: string): Promise<void> {
+  return invoke<void>("block_user", { userId });
+}
+
+export function createChannelInvite(channelId: string): Promise<string> {
+  return invoke<string>("create_channel_invite", { channelId });
+}
+
+export function updateGuildNickname(
+  guildId: string,
+  nick: string | null
+): Promise<void> {
+  return invoke<void>("update_guild_nickname", { guildId, nick });
+}
+
+export function leaveGuild(guildId: string): Promise<void> {
+  return invoke<void>("leave_guild", { guildId });
+}
+
+export function setDmMuted(channelId: string, muted: boolean): Promise<void> {
+  return invoke<void>("set_dm_muted", { channelId, muted });
+}
+
+export function saveGuildFolders(folders: GuildFolder[]): Promise<void> {
+  return invoke<void>("save_guild_folders", { folders });
+}
+
+export function sendDesktopNotification(
+  title: string,
+  body: string
+): Promise<void> {
+  return invoke<void>("send_desktop_notification", { title, body });
+}

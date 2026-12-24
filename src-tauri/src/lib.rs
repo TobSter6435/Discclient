@@ -1,0 +1,1345 @@
+mod auth;
+mod discord;
+mod gateway;
+mod storage;
+
+use auth::{AuthError, DiscordUser};
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
+use discord::{
+    ApplicationCommand, ChannelSummary, DmChannel, GifResult, GuildFolder, Message,
+    SlashCommandOptionInput, StickerPack, UploadFile, UserProfile,
+};
+use gateway::{GatewayManager, ReadySnapshot};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use storage::{SavedAccountSummary, StoredSession};
+use tauri::path::BaseDirectory;
+use tauri::webview::PageLoadEvent;
+use tauri::{AppHandle, Emitter, LogicalSize, Manager, Size, State, Url, WebviewWindowBuilder};
+
+const MAIN_WINDOW_LABEL: &str = "main";
+const PROFILE_CACHE_TTL: Duration = Duration::from_secs(300);
+
+#[derive(Debug, Clone)]
+pub struct SessionData {
+    pub token: String,
+    pub user: DiscordUser,
+    pub cookies: Vec<String>,
+}
+
+/// Unified shared runtime state: single validated session, single pooled HTTP client,
+/// single-window login navigation state, and in-memory caches for messages & favorite GIFs.
+pub struct AppState {
+    pub session: Arc<RwLock<Option<SessionData>>>,
+    pub http: reqwest::Client,
+    pub message_cache: Arc<RwLock<HashMap<String, Vec<Message>>>>,
+    pub prefetch_in_flight: Arc<Mutex<HashSet<String>>>,
+    pub profile_cache: Arc<RwLock<HashMap<String, (Instant, UserProfile)>>>,
+    pub favorite_gifs_cache: Arc<RwLock<Option<Vec<GifResult>>>>,
+    pub sticker_packs_cache: Arc<RwLock<Option<Vec<StickerPack>>>>,
+    pub sticker_lottie_cache: Arc<RwLock<HashMap<String, String>>>,
+    pub command_cache: Arc<RwLock<HashMap<String, Vec<ApplicationCommand>>>>,
+    pub home_url: Mutex<Option<Url>>,
+    pub pending_login_error: Mutex<Option<AuthError>>,
+    pub webview_auth_in_flight: AtomicBool,
+}
+
+impl AppState {
+    fn new() -> Self {
+        Self {
+            session: Arc::new(RwLock::new(None)),
+            http: auth::build_shared_http_client(),
+            message_cache: Arc::new(RwLock::new(HashMap::new())),
+            prefetch_in_flight: Arc::new(Mutex::new(HashSet::new())),
+            profile_cache: Arc::new(RwLock::new(HashMap::new())),
+            favorite_gifs_cache: Arc::new(RwLock::new(None)),
+            sticker_packs_cache: Arc::new(RwLock::new(None)),
+            sticker_lottie_cache: Arc::new(RwLock::new(HashMap::new())),
+            command_cache: Arc::new(RwLock::new(HashMap::new())),
+            home_url: Mutex::new(None),
+            pending_login_error: Mutex::new(None),
+            webview_auth_in_flight: AtomicBool::new(false),
+        }
+    }
+
+    fn set_session(&self, data: SessionData) {
+        if let Ok(mut guard) = self.session.write() {
+            *guard = Some(data);
+        }
+    }
+
+    fn get_session(&self) -> Option<SessionData> {
+        self.session.read().ok().and_then(|g| g.clone())
+    }
+
+    fn get_token(&self) -> Option<String> {
+        self.session
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().map(|s| s.token.clone()))
+    }
+
+    fn record_home_url(&self, url: Url) {
+        if let Ok(mut guard) = self.home_url.lock() {
+            if guard.is_none() {
+                *guard = Some(url);
+            }
+        }
+    }
+
+    fn get_home_url(&self, app: &AppHandle) -> Url {
+        if let Ok(guard) = self.home_url.lock() {
+            if let Some(url) = guard.as_ref() {
+                return url.clone();
+            }
+        }
+        if cfg!(debug_assertions) {
+            if let Some(dev_url) = app.config().build.dev_url.as_ref() {
+                return dev_url.clone();
+            }
+        }
+        #[cfg(target_os = "windows")]
+        let fallback = "http://tauri.localhost/index.html";
+        #[cfg(not(target_os = "windows"))]
+        let fallback = "tauri://localhost/index.html";
+        Url::parse(fallback).expect("valid fallback app URL")
+    }
+
+    fn set_pending_login_error(&self, err: AuthError) {
+        if let Ok(mut guard) = self.pending_login_error.lock() {
+            *guard = Some(err);
+        }
+    }
+
+    fn take_pending_login_error(&self) -> Option<AuthError> {
+        self.pending_login_error.lock().ok().and_then(|mut g| g.take())
+    }
+
+    fn clear_caches(&self) {
+        if let Ok(mut cache) = self.message_cache.write() {
+            cache.clear();
+        }
+        if let Ok(mut inflight) = self.prefetch_in_flight.lock() {
+            inflight.clear();
+        }
+        if let Ok(mut profiles) = self.profile_cache.write() {
+            profiles.clear();
+        }
+        if let Ok(mut gifs) = self.favorite_gifs_cache.write() {
+            *gifs = None;
+        }
+        if let Ok(mut packs) = self.sticker_packs_cache.write() {
+            *packs = None;
+        }
+        if let Ok(mut cmds) = self.command_cache.write() {
+            cmds.clear();
+        }
+    }
+
+    fn clear_all(&self) {
+        if let Ok(mut guard) = self.session.write() {
+            *guard = None;
+        }
+        self.clear_caches();
+        let _ = self.take_pending_login_error();
+        self.webview_auth_in_flight.store(false, Ordering::SeqCst);
+    }
+}
+
+fn current_unix_timestamp() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn require_token(state: &AppState) -> Result<String, String> {
+    state.get_token().filter(|t| !t.is_empty()).ok_or_else(|| {
+        eprintln!("[discclient::rest] request attempted with empty AppState session");
+        "Not signed in. Please sign in again.".to_string()
+    })
+}
+
+fn expand_main_window(app: &AppHandle) {
+    if let Some(main_win) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+        let _ = main_win.set_focus();
+        let _ = main_win.set_size(Size::Logical(LogicalSize::new(1240.0, 820.0)));
+        let _ = main_win.center();
+        let _ = main_win.maximize();
+    }
+}
+
+fn compact_main_window(app: &AppHandle) {
+    if let Some(main_win) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+        let _ = main_win.unmaximize();
+        let _ = main_win.set_size(Size::Logical(LogicalSize::new(900.0, 600.0)));
+        let _ = main_win.center();
+    }
+}
+
+fn navigate_main_home(app: &AppHandle) {
+    let home = app.state::<AppState>().get_home_url(app);
+    if let Some(main_win) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+        eprintln!("[discclient::login] returning single window to Discclient UI");
+        let _ = main_win.navigate(home);
+    }
+}
+
+async fn finalize_login(
+    app: &AppHandle,
+    raw_token: &str,
+    mut extra_cookies: Vec<String>,
+    start_gateway_now: bool,
+) -> Result<DiscordUser, AuthError> {
+    let state = app.state::<AppState>();
+    let validated = auth::validate_token(&state.http, raw_token).await?;
+    eprintln!(
+        "[discclient::login] /users/@me verified -> @{} ({})",
+        validated.user.username, validated.user.id
+    );
+
+    extra_cookies.extend(validated.cookies);
+
+    let session = StoredSession {
+        token: validated.token.clone(),
+        cookies: extra_cookies.clone(),
+        user_id: Some(validated.user.id.clone()),
+        user: Some(validated.user.clone()),
+        saved_at: Some(current_unix_timestamp()),
+    };
+
+    storage::save_session(app, &session).map_err(AuthError::Storage)?;
+    let _ = storage::upsert_account(app, &validated.user, &session);
+
+    // Stop any previous account's gateway and flush caches before activating the new session.
+    app.state::<GatewayManager>().stop();
+    state.clear_caches();
+    state.set_session(SessionData {
+        token: validated.token.clone(),
+        user: validated.user.clone(),
+        cookies: extra_cookies,
+    });
+
+    if start_gateway_now {
+        let _ = app
+            .state::<GatewayManager>()
+            .start(app.clone(), validated.token);
+    }
+
+    eprintln!(
+        "[discclient::login] session saved to AppData & AppState ({} cookie entries)",
+        session.cookies.len()
+    );
+    Ok(validated.user)
+}
+
+#[tauri::command]
+async fn restore_session(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    gw: State<'_, GatewayManager>,
+) -> Result<Option<DiscordUser>, AuthError> {
+    // Instant 0 ms handoff right after returning from in-window Discord login.
+    if let Some(active) = state.get_session() {
+        let _ = gw.start(app.clone(), active.token);
+        expand_main_window(&app);
+        return Ok(Some(active.user));
+    }
+
+    if let Some(login_err) = state.take_pending_login_error() {
+        return Err(login_err);
+    }
+
+    let stored = storage::load_session(&app).map_err(AuthError::Storage)?;
+    let Some(existing) = stored else {
+        return Ok(None);
+    };
+
+    // Fast-boot path: when we have a cached DiscordUser from a previous session, hydrate
+    // AppState + cached ReadySnapshot immediately (<20 ms) and start Gateway + /users/@me
+    // verification in parallel so startup never stalls behind a network waterfall.
+    if let Some(cached_user) = existing.user.clone() {
+        let token_clone = existing.token.clone();
+        let cookies_clone = existing.cookies.clone();
+        state.set_session(SessionData {
+            token: token_clone.clone(),
+            user: cached_user.clone(),
+            cookies: cookies_clone.clone(),
+        });
+
+        if let Some(cached_ready) = storage::load_ready_cache(&app, &cached_user.id) {
+            eprintln!(
+                "[startup] fast-boot hydrated cached ReadySnapshot ({} guilds, {} DMs)",
+                cached_ready.guilds.len(),
+                cached_ready.private_channels.len()
+            );
+            gw.seed_cached_snapshot(cached_ready);
+        }
+
+        let _ = gw.start(app.clone(), token_clone.clone());
+        expand_main_window(&app);
+
+        let app_bg = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let st = app_bg.state::<AppState>();
+            match auth::validate_token(&st.http, &token_clone).await {
+                Ok(validated) => {
+                    let cookies = if validated.cookies.is_empty() {
+                        cookies_clone
+                    } else {
+                        validated.cookies
+                    };
+                    let updated = StoredSession {
+                        token: validated.token.clone(),
+                        cookies: cookies.clone(),
+                        user_id: Some(validated.user.id.clone()),
+                        user: Some(validated.user.clone()),
+                        saved_at: Some(current_unix_timestamp()),
+                    };
+                    st.set_session(SessionData {
+                        token: validated.token.clone(),
+                        user: validated.user.clone(),
+                        cookies,
+                    });
+                    let _ = storage::save_session(&app_bg, &updated);
+                    let _ = storage::upsert_account(&app_bg, &validated.user, &updated);
+                }
+                Err(AuthError::InvalidToken(_)) | Err(AuthError::EmptyToken(_)) => {
+                    eprintln!("[startup] background /users/@me returned 401; invalidating session");
+                    app_bg.state::<GatewayManager>().stop();
+                    st.clear_all();
+                    let _ = storage::clear_session(&app_bg);
+                    compact_main_window(&app_bg);
+                    let _ = app_bg.emit_to(MAIN_WINDOW_LABEL, "session-expired", ());
+                }
+                Err(err) => {
+                    eprintln!("[startup] background validation transient error (keeping session): {err:?}");
+                }
+            }
+        });
+
+        return Ok(Some(cached_user));
+    }
+
+    match auth::validate_token(&state.http, &existing.token).await {
+        Ok(validated) => {
+            let cookies = if validated.cookies.is_empty() {
+                existing.cookies
+            } else {
+                validated.cookies
+            };
+
+            let updated = StoredSession {
+                token: validated.token.clone(),
+                cookies: cookies.clone(),
+                user_id: Some(validated.user.id.clone()),
+                user: Some(validated.user.clone()),
+                saved_at: Some(current_unix_timestamp()),
+            };
+            state.set_session(SessionData {
+                token: validated.token.clone(),
+                user: validated.user.clone(),
+                cookies,
+            });
+            let _ = storage::save_session(&app, &updated);
+            let _ = storage::upsert_account(&app, &validated.user, &updated);
+
+            let _ = gw.start(app.clone(), validated.token);
+            expand_main_window(&app);
+            eprintln!(
+                "[startup] session valid -> @{} (AppState ready, Gateway started)",
+                validated.user.username
+            );
+            Ok(Some(validated.user))
+        }
+        // Only wipe the saved session when Discord explicitly rejects it with 401 Unauthorized.
+        Err(AuthError::InvalidToken(_)) | Err(AuthError::EmptyToken(_)) => {
+            eprintln!("[startup] Discord returned 401 Unauthorized; wiping saved session");
+            state.clear_all();
+            let _ = storage::clear_session(&app);
+            Ok(None)
+        }
+        // Preserve saved session on network errors, timeouts, 403s, or 5xx responses.
+        Err(err) => {
+            eprintln!(
+                "[startup] transient error validating session (keeping saved session intact): {err:?}"
+            );
+            Err(err)
+        }
+    }
+}
+
+/// Navigates the single `"main"` window directly to `https://discord.com/login`.
+/// Once login completes, the window automatically returns to Discclient's `MainShell`.
+#[tauri::command]
+fn start_in_window_discord_login(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), AuthError> {
+    let login_url = auth::DISCORD_LOGIN_URL
+        .parse()
+        .map_err(|e| AuthError::Network(format!("Invalid Discord login URL: {e}")))?;
+
+    let main_win = app
+        .get_webview_window(MAIN_WINDOW_LABEL)
+        .ok_or_else(|| AuthError::Network("Main window is unavailable.".to_string()))?;
+
+    state.webview_auth_in_flight.store(false, Ordering::SeqCst);
+    let _ = state.take_pending_login_error();
+
+    eprintln!(
+        "[discclient::login] navigating single window to {}",
+        auth::DISCORD_LOGIN_URL
+    );
+    main_win
+        .navigate(login_url)
+        .map_err(|e| AuthError::Network(format!("Failed to load Discord login: {e}")))?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn login_with_token(app: AppHandle, token: String) -> Result<DiscordUser, AuthError> {
+    let user = finalize_login(&app, &token, Vec::new(), true).await?;
+    expand_main_window(&app);
+    Ok(user)
+}
+
+#[tauri::command]
+fn logout(
+    app: AppHandle,
+    gw: State<'_, GatewayManager>,
+    state: State<'_, AppState>,
+) -> Result<(), AuthError> {
+    gw.stop();
+    state.clear_all();
+    storage::clear_session(&app).map_err(AuthError::Storage)?;
+    compact_main_window(&app);
+    Ok(())
+}
+
+// --- Multi-Account Switcher ---
+
+#[tauri::command]
+fn list_saved_accounts(app: AppHandle) -> Vec<SavedAccountSummary> {
+    storage::list_accounts(&app)
+}
+
+#[tauri::command]
+async fn switch_account(app: AppHandle, user_id: String) -> Result<DiscordUser, AuthError> {
+    let saved = storage::load_account_session(&app, &user_id).ok_or_else(|| {
+        AuthError::InvalidToken("Saved account was not found. Please sign in again.".to_string())
+    })?;
+    let user = finalize_login(&app, &saved.token, saved.cookies, true).await?;
+    expand_main_window(&app);
+    eprintln!("[discclient::accounts] switched account -> @{}", user.username);
+    Ok(user)
+}
+
+#[tauri::command]
+fn start_add_account_login(app: AppHandle, state: State<'_, AppState>) -> Result<(), AuthError> {
+    let login_url = format!("{}?discclient_add_account=1", auth::DISCORD_LOGIN_URL)
+        .parse()
+        .map_err(|e| AuthError::Network(format!("Invalid Discord login URL: {e}")))?;
+
+    let main_win = app
+        .get_webview_window(MAIN_WINDOW_LABEL)
+        .ok_or_else(|| AuthError::Network("Main window is unavailable.".to_string()))?;
+
+    state.webview_auth_in_flight.store(false, Ordering::SeqCst);
+    let _ = state.take_pending_login_error();
+
+    eprintln!("[discclient::accounts] navigating single window to add a Discord account");
+    main_win
+        .navigate(login_url)
+        .map_err(|e| AuthError::Network(format!("Failed to load Discord login: {e}")))?;
+    Ok(())
+}
+
+#[tauri::command]
+fn remove_saved_account(app: AppHandle, user_id: String) -> Result<Vec<SavedAccountSummary>, String> {
+    storage::remove_account(&app, &user_id)?;
+    Ok(storage::list_accounts(&app))
+}
+
+// --- v0.3: Profiles, Typing, Read ACK, Search, Server Management & Desktop Notifications ---
+
+#[tauri::command]
+async fn get_user_profile(
+    state: State<'_, AppState>,
+    user_id: String,
+    guild_id: Option<String>,
+) -> Result<UserProfile, String> {
+    let cache_key = format!("{}:{}", user_id, guild_id.as_deref().unwrap_or(""));
+    if let Ok(guard) = state.profile_cache.read() {
+        if let Some((ts, cached)) = guard.get(&cache_key) {
+            if ts.elapsed() < PROFILE_CACHE_TTL {
+                return Ok(cached.clone());
+            }
+        }
+    }
+
+    let token = require_token(&state)?;
+    let profile =
+        discord::fetch_user_profile(&state.http, &token, &user_id, guild_id.as_deref()).await?;
+
+    if let Ok(mut guard) = state.profile_cache.write() {
+        if guard.len() > 160 {
+            guard.clear();
+        }
+        guard.insert(cache_key, (Instant::now(), profile.clone()));
+    }
+    Ok(profile)
+}
+
+#[tauri::command]
+async fn prefetch_channel_messages(
+    state: State<'_, AppState>,
+    channel_id: String,
+) -> Result<(), String> {
+    // Already cached in memory — zero HTTP round-trip needed.
+    if let Ok(cache) = state.message_cache.read() {
+        if cache.contains_key(&channel_id) {
+            return Ok(());
+        }
+    }
+    // Dedupe concurrent hover prefetches.
+    {
+        let Ok(mut inflight) = state.prefetch_in_flight.lock() else {
+            return Ok(());
+        };
+        if !inflight.insert(channel_id.clone()) {
+            return Ok(());
+        }
+    }
+
+    let token = match require_token(&state) {
+        Ok(t) => t,
+        Err(_) => {
+            if let Ok(mut inflight) = state.prefetch_in_flight.lock() {
+                inflight.remove(&channel_id);
+            }
+            return Ok(());
+        }
+    };
+
+    let result = discord::fetch_messages(&state.http, &token, &channel_id, None).await;
+    if let Ok(mut inflight) = state.prefetch_in_flight.lock() {
+        inflight.remove(&channel_id);
+    }
+    if let Ok(messages) = result {
+        if let Ok(mut cache) = state.message_cache.write() {
+            cache.insert(channel_id, messages);
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn get_messages_around(
+    state: State<'_, AppState>,
+    channel_id: String,
+    around_id: String,
+) -> Result<Vec<Message>, String> {
+    let token = require_token(&state)?;
+    discord::fetch_messages_around(&state.http, &token, &channel_id, &around_id).await
+}
+
+#[tauri::command]
+async fn send_typing(state: State<'_, AppState>, channel_id: String) -> Result<(), String> {
+    let token = require_token(&state)?;
+    discord::send_typing(&state.http, &token, &channel_id).await
+}
+
+#[tauri::command]
+async fn ack_message(
+    state: State<'_, AppState>,
+    channel_id: String,
+    message_id: String,
+) -> Result<(), String> {
+    let token = require_token(&state)?;
+    discord::ack_message(&state.http, &token, &channel_id, &message_id).await
+}
+
+#[tauri::command]
+async fn search_messages(
+    state: State<'_, AppState>,
+    guild_id: Option<String>,
+    channel_id: String,
+    query: String,
+) -> Result<Vec<Message>, String> {
+    let token = require_token(&state)?;
+    discord::search_messages(
+        &state.http,
+        &token,
+        guild_id.as_deref(),
+        &channel_id,
+        &query,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn set_guild_muted(
+    state: State<'_, AppState>,
+    guild_id: String,
+    muted: bool,
+) -> Result<(), String> {
+    let token = require_token(&state)?;
+    discord::set_guild_muted(&state.http, &token, &guild_id, muted).await
+}
+
+#[tauri::command]
+async fn update_guild_settings(
+    state: State<'_, AppState>,
+    guild_id: String,
+    muted: Option<bool>,
+    mute_seconds: Option<u64>,
+    message_notifications: Option<u8>,
+    hide_muted_channels: Option<bool>,
+) -> Result<(), String> {
+    let token = require_token(&state)?;
+    discord::update_guild_settings(
+        &state.http,
+        &token,
+        &guild_id,
+        muted,
+        mute_seconds,
+        message_notifications,
+        hide_muted_channels,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn set_user_note(
+    state: State<'_, AppState>,
+    user_id: String,
+    note: String,
+) -> Result<(), String> {
+    let token = require_token(&state)?;
+    discord::set_user_note(&state.http, &token, &user_id, &note).await
+}
+
+#[tauri::command]
+async fn close_dm_channel(
+    state: State<'_, AppState>,
+    channel_id: String,
+) -> Result<(), String> {
+    let token = require_token(&state)?;
+    discord::close_dm_channel(&state.http, &token, &channel_id).await
+}
+
+#[tauri::command]
+async fn block_user(state: State<'_, AppState>, user_id: String) -> Result<(), String> {
+    let token = require_token(&state)?;
+    discord::block_user(&state.http, &token, &user_id).await
+}
+
+#[tauri::command]
+async fn create_channel_invite(
+    state: State<'_, AppState>,
+    channel_id: String,
+) -> Result<String, String> {
+    let token = require_token(&state)?;
+    discord::create_channel_invite(&state.http, &token, &channel_id).await
+}
+
+#[tauri::command]
+async fn update_guild_nickname(
+    state: State<'_, AppState>,
+    guild_id: String,
+    nick: Option<String>,
+) -> Result<(), String> {
+    let token = require_token(&state)?;
+    discord::update_guild_nickname(&state.http, &token, &guild_id, nick.as_deref()).await
+}
+
+#[tauri::command]
+async fn leave_guild(state: State<'_, AppState>, guild_id: String) -> Result<(), String> {
+    let token = require_token(&state)?;
+    discord::leave_guild(&state.http, &token, &guild_id).await
+}
+
+#[tauri::command]
+async fn set_dm_muted(
+    state: State<'_, AppState>,
+    channel_id: String,
+    muted: bool,
+) -> Result<(), String> {
+    let token = require_token(&state)?;
+    discord::set_dm_muted(&state.http, &token, &channel_id, muted).await
+}
+
+#[tauri::command]
+async fn save_guild_folders(
+    state: State<'_, AppState>,
+    folders: Vec<GuildFolder>,
+) -> Result<(), String> {
+    let token = require_token(&state)?;
+    discord::update_guild_folders_proto(&state.http, &token, &folders).await
+}
+
+#[tauri::command]
+fn send_desktop_notification(title: String, body: String) {
+    let safe_title: String = title.chars().take(120).collect();
+    let safe_body: String = body.chars().take(280).collect();
+
+    std::thread::spawn(move || {
+        #[cfg(target_os = "linux")]
+        {
+            let _ = Command::new("notify-send")
+                .arg("--app-name=Discclient")
+                .arg("--")
+                .arg(&safe_title)
+                .arg(&safe_body)
+                .status();
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+            let script = format!(
+                "display notification \"{}\" with title \"{}\"",
+                esc(&safe_body),
+                esc(&safe_title)
+            );
+            let _ = Command::new("osascript").arg("-e").arg(&script).status();
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let esc = |s: &str| s.replace('\'', "''");
+            let ps = format!(
+                "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null; \
+                 $t = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02); \
+                 $t.GetElementsByTagName('text').Item(0).AppendChild($t.CreateTextNode('{}')) > $null; \
+                 $t.GetElementsByTagName('text').Item(1).AppendChild($t.CreateTextNode('{}')) > $null; \
+                 [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Discclient').Show([Windows.UI.Notifications.ToastNotification]::new($t))",
+                esc(&safe_title),
+                esc(&safe_body)
+            );
+            let _ = Command::new("powershell")
+                .args(["-NoProfile", "-Command", &ps])
+                .status();
+        }
+    });
+}
+
+// --- Gateway & Discord REST commands (all read from shared AppState) ---
+
+#[tauri::command]
+fn start_gateway(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    gw: State<'_, GatewayManager>,
+) -> Result<Option<ReadySnapshot>, String> {
+    let token = require_token(&state)?;
+    Ok(gw.start(app, token))
+}
+
+#[tauri::command]
+fn stop_gateway(gw: State<'_, GatewayManager>) {
+    gw.stop();
+}
+
+#[tauri::command]
+async fn get_guild_channels(
+    state: State<'_, AppState>,
+    guild_id: String,
+) -> Result<Vec<ChannelSummary>, String> {
+    let token = require_token(&state)?;
+    discord::fetch_guild_channels(&state.http, &token, &guild_id).await
+}
+
+#[tauri::command]
+async fn get_messages(
+    state: State<'_, AppState>,
+    channel_id: String,
+    before: Option<String>,
+) -> Result<Vec<Message>, String> {
+    let token = require_token(&state)?;
+    let messages =
+        discord::fetch_messages(&state.http, &token, &channel_id, before.as_deref()).await?;
+
+    if before.is_none() {
+        if let Ok(mut cache) = state.message_cache.write() {
+            cache.insert(channel_id, messages.clone());
+        }
+    }
+    Ok(messages)
+}
+
+#[tauri::command]
+fn get_cached_messages(state: State<'_, AppState>, channel_id: String) -> Option<Vec<Message>> {
+    state
+        .message_cache
+        .read()
+        .ok()
+        .and_then(|c| c.get(&channel_id).cloned())
+}
+
+#[tauri::command]
+async fn send_message(
+    state: State<'_, AppState>,
+    channel_id: String,
+    content: String,
+    reply_to_message_id: Option<String>,
+) -> Result<Message, String> {
+    let token = require_token(&state)?;
+    let msg = discord::send_message(
+        &state.http,
+        &token,
+        &channel_id,
+        &content,
+        reply_to_message_id.as_deref(),
+    )
+    .await?;
+
+    if let Ok(mut cache) = state.message_cache.write() {
+        if let Some(list) = cache.get_mut(&channel_id) {
+            if !list.iter().any(|m| m.id == msg.id) {
+                list.push(msg.clone());
+            }
+        }
+    }
+    Ok(msg)
+}
+
+#[tauri::command]
+async fn send_message_with_files(
+    state: State<'_, AppState>,
+    channel_id: String,
+    content: String,
+    reply_to_message_id: Option<String>,
+    files: Vec<UploadFile>,
+) -> Result<Message, String> {
+    let token = require_token(&state)?;
+    let msg = discord::send_message_with_files(
+        &state.http,
+        &token,
+        &channel_id,
+        &content,
+        reply_to_message_id.as_deref(),
+        files,
+    )
+    .await?;
+
+    if let Ok(mut cache) = state.message_cache.write() {
+        if let Some(list) = cache.get_mut(&channel_id) {
+            if !list.iter().any(|m| m.id == msg.id) {
+                list.push(msg.clone());
+            }
+        }
+    }
+    Ok(msg)
+}
+
+#[tauri::command]
+async fn edit_message(
+    state: State<'_, AppState>,
+    channel_id: String,
+    message_id: String,
+    content: String,
+) -> Result<Message, String> {
+    let token = require_token(&state)?;
+    let msg =
+        discord::edit_message(&state.http, &token, &channel_id, &message_id, &content).await?;
+
+    if let Ok(mut cache) = state.message_cache.write() {
+        if let Some(list) = cache.get_mut(&channel_id) {
+            if let Some(existing) = list.iter_mut().find(|m| m.id == msg.id) {
+                *existing = msg.clone();
+            }
+        }
+    }
+    Ok(msg)
+}
+
+#[tauri::command]
+async fn delete_message(
+    state: State<'_, AppState>,
+    channel_id: String,
+    message_id: String,
+) -> Result<(), String> {
+    let token = require_token(&state)?;
+    discord::delete_message(&state.http, &token, &channel_id, &message_id).await?;
+
+    if let Ok(mut cache) = state.message_cache.write() {
+        if let Some(list) = cache.get_mut(&channel_id) {
+            list.retain(|m| m.id != message_id);
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn send_friend_request(state: State<'_, AppState>, username: String) -> Result<(), String> {
+    let token = require_token(&state)?;
+    discord::send_friend_request(&state.http, &token, &username).await
+}
+
+#[tauri::command]
+async fn accept_friend_request(state: State<'_, AppState>, user_id: String) -> Result<(), String> {
+    let token = require_token(&state)?;
+    discord::accept_friend_request(&state.http, &token, &user_id).await
+}
+
+#[tauri::command]
+async fn remove_relationship(state: State<'_, AppState>, user_id: String) -> Result<(), String> {
+    let token = require_token(&state)?;
+    discord::remove_relationship(&state.http, &token, &user_id).await
+}
+
+#[tauri::command]
+async fn open_dm(state: State<'_, AppState>, recipient_id: String) -> Result<DmChannel, String> {
+    let token = require_token(&state)?;
+    discord::create_dm_channel(&state.http, &token, &[recipient_id]).await
+}
+
+#[tauri::command]
+async fn create_group_dm(
+    state: State<'_, AppState>,
+    recipient_ids: Vec<String>,
+) -> Result<DmChannel, String> {
+    let token = require_token(&state)?;
+    discord::create_dm_channel(&state.http, &token, &recipient_ids).await
+}
+
+#[tauri::command]
+async fn get_favorite_gifs(
+    state: State<'_, AppState>,
+    force_refresh: Option<bool>,
+) -> Result<Vec<GifResult>, String> {
+    if !force_refresh.unwrap_or(false) {
+        if let Ok(guard) = state.favorite_gifs_cache.read() {
+            if let Some(cached) = guard.as_ref() {
+                return Ok(cached.clone());
+            }
+        }
+    }
+
+    let token = require_token(&state)?;
+    let gifs = discord::fetch_favorite_gifs(&state.http, &token).await?;
+    if let Ok(mut guard) = state.favorite_gifs_cache.write() {
+        *guard = Some(gifs.clone());
+    }
+    Ok(gifs)
+}
+
+#[tauri::command]
+async fn search_gifs(
+    state: State<'_, AppState>,
+    query: Option<String>,
+    api_key: Option<String>,
+) -> Result<Vec<GifResult>, String> {
+    let token = require_token(&state)?;
+    discord::search_gifs(&state.http, &token, query.as_deref(), api_key.as_deref()).await
+}
+
+#[tauri::command]
+async fn toggle_favorite_gif(
+    state: State<'_, AppState>,
+    gif: GifResult,
+    favorite: bool,
+) -> Result<Vec<GifResult>, String> {
+    let token = require_token(&state)?;
+    let updated = discord::toggle_favorite_gif(&state.http, &token, &gif, favorite).await?;
+    if let Ok(mut guard) = state.favorite_gifs_cache.write() {
+        *guard = Some(updated.clone());
+    }
+    Ok(updated)
+}
+
+#[tauri::command]
+async fn get_sticker_packs(state: State<'_, AppState>) -> Result<Vec<StickerPack>, String> {
+    if let Ok(guard) = state.sticker_packs_cache.read() {
+        if let Some(cached) = guard.as_ref() {
+            return Ok(cached.clone());
+        }
+    }
+    let token = require_token(&state)?;
+    let packs = discord::fetch_sticker_packs(&state.http, &token).await?;
+    if let Ok(mut guard) = state.sticker_packs_cache.write() {
+        *guard = Some(packs.clone());
+    }
+    Ok(packs)
+}
+
+#[tauri::command]
+async fn get_sticker_lottie(
+    state: State<'_, AppState>,
+    sticker_id: String,
+) -> Result<String, String> {
+    if let Ok(guard) = state.sticker_lottie_cache.read() {
+        if let Some(cached) = guard.get(&sticker_id) {
+            return Ok(cached.clone());
+        }
+    }
+    let json = discord::fetch_sticker_lottie(&state.http, &sticker_id).await?;
+    if let Ok(mut guard) = state.sticker_lottie_cache.write() {
+        if guard.len() > 200 {
+            guard.clear();
+        }
+        guard.insert(sticker_id, json.clone());
+    }
+    Ok(json)
+}
+
+#[tauri::command]
+async fn send_sticker(
+    state: State<'_, AppState>,
+    channel_id: String,
+    sticker_id: String,
+    reply_to_message_id: Option<String>,
+) -> Result<Message, String> {
+    let token = require_token(&state)?;
+    let msg = discord::send_sticker(
+        &state.http,
+        &token,
+        &channel_id,
+        &sticker_id,
+        reply_to_message_id.as_deref(),
+    )
+    .await?;
+
+    if let Ok(mut cache) = state.message_cache.write() {
+        if let Some(list) = cache.get_mut(&channel_id) {
+            if !list.iter().any(|m| m.id == msg.id) {
+                list.push(msg.clone());
+            }
+        }
+    }
+    Ok(msg)
+}
+
+#[tauri::command]
+async fn toggle_reaction(
+    state: State<'_, AppState>,
+    channel_id: String,
+    message_id: String,
+    emoji_name: String,
+    emoji_id: Option<String>,
+    add: bool,
+) -> Result<(), String> {
+    let token = require_token(&state)?;
+    discord::toggle_reaction(
+        &state.http,
+        &token,
+        &channel_id,
+        &message_id,
+        &emoji_name,
+        emoji_id.as_deref(),
+        add,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn get_application_commands(
+    state: State<'_, AppState>,
+    guild_id: Option<String>,
+    channel_id: String,
+) -> Result<Vec<ApplicationCommand>, String> {
+    let cache_key = guild_id
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(|g| format!("guild:{g}"))
+        .unwrap_or_else(|| format!("dm:{channel_id}"));
+
+    if let Ok(guard) = state.command_cache.read() {
+        if let Some(cached) = guard.get(&cache_key) {
+            return Ok(cached.clone());
+        }
+    }
+
+    let token = require_token(&state)?;
+    let cmds =
+        discord::fetch_application_commands(&state.http, &token, guild_id.as_deref(), &channel_id)
+            .await?;
+
+    if let Ok(mut guard) = state.command_cache.write() {
+        guard.insert(cache_key, cmds.clone());
+    }
+    Ok(cmds)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn invoke_slash_command(
+    state: State<'_, AppState>,
+    channel_id: String,
+    guild_id: Option<String>,
+    command_id: String,
+    application_id: String,
+    version: String,
+    name: String,
+    options: Vec<SlashCommandOptionInput>,
+) -> Result<(), String> {
+    let token = require_token(&state)?;
+    discord::invoke_slash_command(
+        &state.http,
+        &token,
+        &channel_id,
+        guild_id.as_deref(),
+        &command_id,
+        &application_id,
+        &version,
+        &name,
+        &options,
+    )
+    .await
+}
+
+fn sanitize_filename(name: &str) -> String {
+    let trimmed = name.trim();
+    let base = trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("download")
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>();
+    let cleaned = base.trim_matches('.');
+    if cleaned.is_empty() {
+        "discclient-media.png".to_string()
+    } else {
+        cleaned.to_string()
+    }
+}
+
+#[tauri::command]
+async fn download_media_file(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    url: Option<String>,
+    data_base64: Option<String>,
+    filename: String,
+) -> Result<String, String> {
+    let bytes = if let Some(b64) = data_base64.filter(|s| !s.is_empty()) {
+        let stripped = b64.split_once(',').map(|(_, rest)| rest).unwrap_or(&b64);
+        STANDARD
+            .decode(stripped.trim())
+            .map_err(|e| format!("Failed to decode edited image: {e}"))?
+    } else if let Some(remote_url) = url.filter(|s| !s.is_empty()) {
+        let resp = state
+            .http
+            .get(&remote_url)
+            .send()
+            .await
+            .map_err(|e| format!("Failed to download media: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("Download failed (HTTP {}).", resp.status().as_u16()));
+        }
+        resp.bytes()
+            .await
+            .map_err(|e| format!("Failed to read media bytes: {e}"))?
+            .to_vec()
+    } else {
+        return Err("No media source provided to download.".to_string());
+    };
+
+    let downloads_dir = app
+        .path()
+        .resolve("", BaseDirectory::Download)
+        .or_else(|_| app.path().resolve("downloads", BaseDirectory::AppData))
+        .map_err(|e| format!("Could not resolve Downloads directory: {e}"))?;
+    fs::create_dir_all(&downloads_dir)
+        .map_err(|e| format!("Failed to create Downloads directory: {e}"))?;
+
+    let safe_name = sanitize_filename(&filename);
+    let (stem, ext) = match safe_name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
+        _ => (safe_name.clone(), String::new()),
+    };
+
+    let mut target = downloads_dir.join(&safe_name);
+    let mut counter = 1u32;
+    while target.exists() && counter < 999 {
+        target = downloads_dir.join(format!("{stem} ({counter}){ext}"));
+        counter += 1;
+    }
+
+    fs::write(&target, &bytes).map_err(|e| format!("Failed to save file: {e}"))?;
+    Ok(target.display().to_string())
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .manage(AppState::new())
+        .manage(GatewayManager::default())
+        .setup(|app| {
+            let main_config = app
+                .config()
+                .app
+                .windows
+                .first()
+                .cloned()
+                .expect("main window config missing in tauri.conf.json");
+
+            let extraction_script = auth::build_login_extraction_script();
+            let app_for_load = app.handle().clone();
+            let app_for_nav = app.handle().clone();
+
+            let mut builder = WebviewWindowBuilder::from_config(app.handle(), &main_config)?
+                .initialization_script(&extraction_script);
+
+            // Persist WebView cookies/storage across restarts like a standard desktop browser.
+            if let Ok(data_dir) = app.path().resolve("webview-data", BaseDirectory::AppData) {
+                builder = builder.data_directory(data_dir);
+            }
+
+            // Use the exact unified browser User-Agent so login WebView, REST, and Gateway match 100%.
+            #[cfg(target_os = "linux")]
+            {
+                builder = builder.user_agent(auth::USER_AGENT);
+            }
+
+            builder
+                .on_page_load(move |_webview, payload| {
+                    let url = payload.url();
+                    let host = url.host_str().unwrap_or("");
+                    if !host.ends_with("discord.com") && host != auth::WEBVIEW_CALLBACK_HOST {
+                        app_for_load.state::<AppState>().record_home_url(url.clone());
+                        return;
+                    }
+                    let phase = match payload.event() {
+                        PageLoadEvent::Started => "started",
+                        PageLoadEvent::Finished => "finished",
+                    };
+                    eprintln!(
+                        "[discclient::login] page load {phase} -> {}://{}{}",
+                        url.scheme(),
+                        host,
+                        url.path()
+                    );
+                })
+                .on_navigation(move |url| {
+                    if url.host_str() == Some(auth::WEBVIEW_CALLBACK_HOST) {
+                        if url.path() == "/cancel-login" {
+                            eprintln!("[discclient::login] user clicked Back to Discclient");
+                            let handle = app_for_nav.clone();
+                            tauri::async_runtime::spawn(async move {
+                                navigate_main_home(&handle);
+                            });
+                            return false;
+                        }
+
+                        if let Some(fragment) = url.fragment().filter(|s| !s.is_empty()) {
+                            if let Some((source, token)) = auth::parse_callback_fragment(fragment) {
+                                let state = app_for_nav.state::<AppState>();
+                                if !state.webview_auth_in_flight.swap(true, Ordering::SeqCst) {
+                                    eprintln!(
+                                        "[discclient::login] token extracted via {source} (len={})",
+                                        token.len()
+                                    );
+                                    let handle = app_for_nav.clone();
+                                    tauri::async_runtime::spawn(async move {
+                                        // Delay Gateway start until after discord.com unloads so two Gateway
+                                        // sessions don't overlap during the handoff; restore_session starts it.
+                                        match finalize_login(&handle, &token, Vec::new(), false)
+                                            .await
+                                        {
+                                            Ok(user) => {
+                                                eprintln!(
+                                                    "[discclient::login] single-window login succeeded -> @{}",
+                                                    user.username
+                                                );
+                                                expand_main_window(&handle);
+                                                navigate_main_home(&handle);
+                                            }
+                                            Err(err) => {
+                                                eprintln!(
+                                                    "[discclient::login] validation/save failed: {err:?}"
+                                                );
+                                                let st = handle.state::<AppState>();
+                                                st.set_pending_login_error(err);
+                                                st.webview_auth_in_flight
+                                                    .store(false, Ordering::SeqCst);
+                                                navigate_main_home(&handle);
+                                            }
+                                        }
+                                    });
+                                }
+                            }
+                        }
+                        return false;
+                    }
+
+                    if url.host_str().is_some_and(|h| h.ends_with("discord.com")) {
+                        eprintln!(
+                            "[discclient::login] URL changed -> {}://{}{}",
+                            url.scheme(),
+                            url.host_str().unwrap_or(""),
+                            url.path()
+                        );
+                    }
+                    true
+                })
+                .build()?;
+
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            restore_session,
+            start_in_window_discord_login,
+            login_with_token,
+            logout,
+            list_saved_accounts,
+            switch_account,
+            start_add_account_login,
+            remove_saved_account,
+            start_gateway,
+            stop_gateway,
+            get_guild_channels,
+            get_messages,
+            get_cached_messages,
+            prefetch_channel_messages,
+            get_messages_around,
+            send_message,
+            send_message_with_files,
+            edit_message,
+            delete_message,
+            send_friend_request,
+            accept_friend_request,
+            remove_relationship,
+            open_dm,
+            create_group_dm,
+            get_favorite_gifs,
+            search_gifs,
+            toggle_favorite_gif,
+            get_sticker_packs,
+            get_sticker_lottie,
+            send_sticker,
+            toggle_reaction,
+            get_application_commands,
+            invoke_slash_command,
+            download_media_file,
+            get_user_profile,
+            send_typing,
+            ack_message,
+            search_messages,
+            set_guild_muted,
+            update_guild_settings,
+            save_guild_folders,
+            set_user_note,
+            close_dm_channel,
+            block_user,
+            create_channel_invite,
+            update_guild_nickname,
+            leave_guild,
+            set_dm_muted,
+            send_desktop_notification,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running Discclient");
+}

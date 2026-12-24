@@ -1,0 +1,926 @@
+import {
+  FormEvent,
+  MouseEvent as ReactMouseEvent,
+  memo,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import {
+  ChannelSummary,
+  DiscordUser,
+  DmChannel,
+  GuildSummary,
+  ReadStateEntry,
+  SavedAccountSummary,
+  UserSummary,
+  displayNameOf,
+  formatDmTitle,
+  getDmAvatar,
+  handleOf,
+  isSnowflakeNewer,
+  prefetchChannelMessages,
+} from "../lib/api";
+import {
+  IconHash,
+  IconLock,
+  IconMail,
+  IconMegaphone,
+  IconPin,
+  IconStar,
+  IconUsers,
+} from "./Icons";
+
+interface SidebarProps {
+  currentUser: DiscordUser;
+  selectedGuild: GuildSummary | null;
+  showingFavorites: boolean;
+  showingRequests: boolean;
+  guilds: GuildSummary[];
+  favoriteGuildIds: Set<string>;
+  favoriteDmIds: Set<string>;
+  pinnedDmIds: string[];
+  friendNicknames: Record<string, string>;
+  channelsLoading: boolean;
+  isInitialLoading: boolean;
+  showHiddenChannels: boolean;
+  privateChannels: DmChannel[];
+  messageRequestCount: number;
+  presences: Record<string, string>;
+  readStates: Record<string, ReadStateEntry>;
+  mutedGuildIds: Set<string>;
+  activeChannelId: string | null;
+  showingFriends: boolean;
+  pendingCount: number;
+  gatewayState: string;
+  isLoggingOut: boolean;
+  savedAccounts: SavedAccountSummary[];
+  switchingAccountId: string | null;
+  onSelectFriends: () => void;
+  onSelectRequests: () => void;
+  onOpenQuickSwitcher: () => void;
+  onSelectChannel: (channelId: string, openInNewTab?: boolean) => void;
+  onSelectGuild: (guildId: string, openInNewTab?: boolean) => void;
+  onToggleShowHidden: () => void;
+  onToggleFavoriteGuild: (guildId: string) => void;
+  onToggleFavoriteDm: (channelId: string) => void;
+  onOpenGroupModal: () => void;
+  onLogout: () => void;
+  onSwitchAccount: (userId: string) => void;
+  onAddAccount: () => void;
+  onAddAccountToken: (token: string) => Promise<void>;
+  onRemoveSavedAccount: (userId: string) => void;
+  onOpenUserProfile: (user: UserSummary, guildId: string | null) => void;
+  onOpenDmContextMenu: (e: ReactMouseEvent, dm: DmChannel) => void;
+}
+
+export const Sidebar = memo(function Sidebar({
+  currentUser,
+  selectedGuild,
+  showingFavorites,
+  showingRequests,
+  guilds,
+  favoriteGuildIds,
+  favoriteDmIds,
+  pinnedDmIds,
+  friendNicknames,
+  channelsLoading,
+  isInitialLoading,
+  showHiddenChannels,
+  privateChannels,
+  messageRequestCount,
+  presences,
+  readStates,
+  mutedGuildIds,
+  activeChannelId,
+  showingFriends,
+  pendingCount,
+  gatewayState,
+  isLoggingOut,
+  savedAccounts,
+  switchingAccountId,
+  onSelectFriends,
+  onSelectRequests,
+  onOpenQuickSwitcher,
+  onSelectChannel,
+  onSelectGuild,
+  onToggleShowHidden,
+  onToggleFavoriteGuild,
+  onToggleFavoriteDm,
+  onOpenGroupModal,
+  onLogout,
+  onSwitchAccount,
+  onAddAccount,
+  onAddAccountToken,
+  onRemoveSavedAccount,
+  onOpenUserProfile,
+  onOpenDmContextMenu,
+}: SidebarProps) {
+  const [collapsedCategories, setCollapsedCategories] = useState<
+    Record<string, boolean>
+  >({});
+  const [switcherOpen, setSwitcherOpen] = useState(false);
+  const [tokenMode, setTokenMode] = useState(false);
+  const [tokenInput, setTokenInput] = useState("");
+  const [tokenBusy, setTokenBusy] = useState(false);
+  const [tokenError, setTokenError] = useState<string | null>(null);
+  const switcherRef = useRef<HTMLDivElement | null>(null);
+  const hoverPrefetchTimerRef = useRef<number | null>(null);
+
+  function schedulePrefetch(channelId: string) {
+    if (channelId === activeChannelId) return;
+    if (hoverPrefetchTimerRef.current !== null) {
+      window.clearTimeout(hoverPrefetchTimerRef.current);
+    }
+    hoverPrefetchTimerRef.current = window.setTimeout(() => {
+      hoverPrefetchTimerRef.current = null;
+      void prefetchChannelMessages(channelId).catch(() => {});
+    }, 95);
+  }
+
+  function cancelPrefetch() {
+    if (hoverPrefetchTimerRef.current !== null) {
+      window.clearTimeout(hoverPrefetchTimerRef.current);
+      hoverPrefetchTimerRef.current = null;
+    }
+  }
+
+  useEffect(() => {
+    return () => cancelPrefetch();
+  }, []);
+
+  useEffect(() => {
+    if (!switcherOpen) return;
+    function onDocDown(e: MouseEvent) {
+      if (
+        switcherRef.current &&
+        !switcherRef.current.contains(e.target as Node)
+      ) {
+        setSwitcherOpen(false);
+        setTokenMode(false);
+        setTokenError(null);
+      }
+    }
+    function onKey(e: KeyboardEvent) {
+      if (e.key === "Escape") {
+        setSwitcherOpen(false);
+        setTokenMode(false);
+      }
+    }
+    document.addEventListener("mousedown", onDocDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDocDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [switcherOpen]);
+
+  function toggleCategory(categoryId: string) {
+    setCollapsedCategories((prev) => ({
+      ...prev,
+      [categoryId]: !prev[categoryId],
+    }));
+  }
+
+  async function handleTokenAdd(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    if (!tokenInput.trim() || tokenBusy) return;
+    setTokenBusy(true);
+    setTokenError(null);
+    try {
+      await onAddAccountToken(tokenInput.trim());
+      setTokenInput("");
+      setTokenMode(false);
+      setSwitcherOpen(false);
+    } catch (err) {
+      setTokenError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setTokenBusy(false);
+    }
+  }
+
+  const regularDms = useMemo(
+    () => privateChannels.filter((dm) => !dm.is_message_request),
+    [privateChannels]
+  );
+
+  const pinnedSet = useMemo(() => new Set(pinnedDmIds), [pinnedDmIds]);
+
+  const pinnedDms = useMemo(() => {
+    const byId = new Map(regularDms.map((d) => [d.id, d]));
+    return pinnedDmIds
+      .map((id) => byId.get(id))
+      .filter((d): d is DmChannel => Boolean(d));
+  }, [regularDms, pinnedDmIds]);
+
+  const unpinnedDms = useMemo(
+    () => regularDms.filter((dm) => !pinnedSet.has(dm.id)),
+    [regularDms, pinnedSet]
+  );
+
+  const favoriteGuilds = useMemo(
+    () => guilds.filter((g) => favoriteGuildIds.has(g.id)),
+    [guilds, favoriteGuildIds]
+  );
+
+  const favoriteGroups = useMemo(
+    () =>
+      privateChannels.filter((dm) => dm.kind === 3 && favoriteDmIds.has(dm.id)),
+    [privateChannels, favoriteDmIds]
+  );
+
+  const favoriteDirects = useMemo(
+    () =>
+      privateChannels.filter((dm) => dm.kind === 1 && favoriteDmIds.has(dm.id)),
+    [privateChannels, favoriteDmIds]
+  );
+
+  const hiddenCount = selectedGuild
+    ? selectedGuild.channels.filter(
+        (c) => (c.kind === 0 || c.kind === 5) && c.can_view === false
+      ).length
+    : 0;
+
+  function dmDisplayTitle(dm: DmChannel): string {
+    if (dm.kind === 1 && dm.recipients[0]) {
+      const customNick = friendNicknames[dm.recipients[0].id];
+      if (customNick) return customNick;
+    }
+    return formatDmTitle(dm);
+  }
+
+  function renderDmRow(dm: DmChannel, isPinnedRow: boolean, showUnfavBtn = false) {
+    const active =
+      !showingFriends && !showingRequests && activeChannelId === dm.id;
+    const title = dmDisplayTitle(dm);
+    const avatar = getDmAvatar(dm);
+    const peer = dm.kind === 1 ? dm.recipients[0] ?? null : null;
+    const status = peer ? presences[peer.id] ?? "offline" : null;
+    const rs = readStates[dm.id];
+    const mentions = rs?.mention_count ?? 0;
+    const unread =
+      !active &&
+      (mentions > 0 ||
+        isSnowflakeNewer(dm.last_message_id, rs?.last_message_id));
+
+    return (
+      <div className="dm-row-wrap" key={dm.id}>
+        <button
+          type="button"
+          className={[
+            "dm-row",
+            active ? "dm-row-active" : "",
+            unread ? "dm-row-unread" : "",
+          ]
+            .filter(Boolean)
+            .join(" ")}
+          onClick={(e) => onSelectChannel(dm.id, e.ctrlKey || e.metaKey)}
+          onMouseEnter={() => schedulePrefetch(dm.id)}
+          onMouseLeave={cancelPrefetch}
+          onAuxClick={(e) => {
+            if (e.button === 1) {
+              e.preventDefault();
+              onSelectChannel(dm.id, true);
+            }
+          }}
+          onContextMenu={(e) => onOpenDmContextMenu(e, dm)}
+        >
+          <span className="dm-avatar-wrap">
+            {avatar ? (
+              <img className="dm-avatar" src={avatar} alt="" loading="lazy" />
+            ) : (
+              <span className="dm-avatar-fallback">
+                {dm.kind === 3
+                  ? `${dm.recipients.length + 1}`
+                  : title.slice(0, 2).toUpperCase()}
+              </span>
+            )}
+            {status && (
+              <span
+                className={`presence-dot presence-${status}`}
+                aria-hidden="true"
+              />
+            )}
+          </span>
+
+          <span className="dm-meta">
+            <span className="dm-title">{title}</span>
+            {dm.kind === 3 && (
+              <span className="dm-sub">
+                {dm.recipients.length + 1} members
+              </span>
+            )}
+          </span>
+
+          {isPinnedRow && (
+            <span className="dm-pin-indicator" title="Pinned" aria-hidden="true">
+              <IconPin size={12} />
+            </span>
+          )}
+
+          {mentions > 0 ? (
+            <span className="count-pill count-pill-mention">
+              {mentions > 99 ? "99+" : mentions}
+            </span>
+          ) : unread ? (
+            <span className="dm-unread-dot" aria-hidden="true" />
+          ) : null}
+        </button>
+
+        {showUnfavBtn && (
+          <button
+            type="button"
+            className="fav-row-unstar"
+            onClick={() => onToggleFavoriteDm(dm.id)}
+            title="Remove from Favorites"
+            aria-label={`Remove ${title} from Favorites`}
+          >
+            <IconStar size={14} filled />
+          </button>
+        )}
+      </div>
+    );
+  }
+
+  function renderServerChannels(guild: GuildSummary) {
+    const guildMuted = mutedGuildIds.has(guild.id);
+    const categories = guild.channels
+      .filter((c) => c.kind === 4)
+      .sort((a, b) => a.position - b.position);
+    const textChannels = guild.channels
+      .filter(
+        (c) =>
+          (c.kind === 0 || c.kind === 5) &&
+          (showHiddenChannels || c.can_view !== false)
+      )
+      .sort((a, b) => a.position - b.position);
+
+    if (channelsLoading && textChannels.length === 0) {
+      return (
+        <div className="sidebar-scroll sidebar-skeletons" aria-busy="true">
+          {Array.from({ length: 8 }).map((_, i) => (
+            <div key={i} className="skel-row">
+              <span className="skel-line skel-w-75" />
+            </div>
+          ))}
+        </div>
+      );
+    }
+
+    if (textChannels.length === 0) {
+      return (
+        <div className="sidebar-empty">
+          <span>No text channels available</span>
+        </div>
+      );
+    }
+
+    const categoryIds = new Set(categories.map((c) => c.id));
+    const uncategorized = textChannels.filter(
+      (c) => !c.parent_id || !categoryIds.has(c.parent_id)
+    );
+
+    function renderChannelRow(channel: ChannelSummary) {
+      const active = activeChannelId === channel.id;
+      const locked = channel.can_view === false;
+      const rs = readStates[channel.id];
+      const mentions = locked || guildMuted ? 0 : rs?.mention_count ?? 0;
+      const unread =
+        !locked &&
+        !guildMuted &&
+        !active &&
+        isSnowflakeNewer(channel.last_message_id, rs?.last_message_id);
+
+      return (
+        <button
+          key={channel.id}
+          type="button"
+          className={[
+            "channel-row",
+            active ? "channel-row-active" : "",
+            locked ? "channel-row-locked" : "",
+            unread ? "channel-row-unread" : "",
+          ]
+            .filter(Boolean)
+            .join(" ")}
+          onClick={(e) => onSelectChannel(channel.id, e.ctrlKey || e.metaKey)}
+          onMouseEnter={() => {
+            if (!locked) schedulePrefetch(channel.id);
+          }}
+          onMouseLeave={cancelPrefetch}
+          onAuxClick={(e) => {
+            if (e.button === 1) {
+              e.preventDefault();
+              onSelectChannel(channel.id, true);
+            }
+          }}
+          title={
+            locked
+              ? `${channel.name} (Hidden channel — no permission to read messages)`
+              : `${channel.name} (Middle-click or Ctrl+Click for new tab)`
+          }
+        >
+          {unread && <span className="channel-unread-dot" aria-hidden="true" />}
+          <span className="channel-hash" aria-hidden="true">
+            {locked ? (
+              <IconLock size={14} />
+            ) : channel.kind === 5 ? (
+              <IconMegaphone size={14} />
+            ) : (
+              <IconHash size={14} />
+            )}
+          </span>
+          <span className="channel-name">{channel.name}</span>
+          {mentions > 0 && (
+            <span className="count-pill count-pill-mention">
+              {mentions > 99 ? "99+" : mentions}
+            </span>
+          )}
+        </button>
+      );
+    }
+
+    return (
+      <div className="sidebar-scroll">
+        {uncategorized.length > 0 && (
+          <div className="channel-group">
+            {uncategorized.map(renderChannelRow)}
+          </div>
+        )}
+
+        {categories.map((cat) => {
+          const children = textChannels.filter((c) => c.parent_id === cat.id);
+          if (children.length === 0) return null;
+          const collapsed = Boolean(collapsedCategories[cat.id]);
+
+          return (
+            <div className="channel-group" key={cat.id}>
+              <button
+                type="button"
+                className="category-header"
+                onClick={() => toggleCategory(cat.id)}
+                aria-expanded={!collapsed}
+              >
+                <span className="category-caret" aria-hidden="true">
+                  {collapsed ? "▸" : "▾"}
+                </span>
+                <span className="category-name">{cat.name}</span>
+              </button>
+              {!collapsed && children.map(renderChannelRow)}
+            </div>
+          );
+        })}
+      </div>
+    );
+  }
+
+  function renderFavoritesSidebar() {
+    const empty =
+      favoriteGuilds.length === 0 &&
+      favoriteGroups.length === 0 &&
+      favoriteDirects.length === 0;
+
+    return (
+      <div className="sidebar-scroll">
+        {empty ? (
+          <div className="sidebar-empty fav-empty">
+            <span className="fav-empty-star" aria-hidden="true">
+              <IconStar size={26} />
+            </span>
+            <p>
+              Right-click any server, group, or DM and choose{" "}
+              <strong>Add to Favorites</strong> to pin it here.
+            </p>
+          </div>
+        ) : (
+          <>
+            {favoriteGuilds.length > 0 && (
+              <>
+                <div className="sidebar-section-header">
+                  <span>FAVORITE SERVERS — {favoriteGuilds.length}</span>
+                </div>
+                {favoriteGuilds.map((g) => (
+                  <div className="dm-row-wrap" key={g.id}>
+                    <button
+                      type="button"
+                      className="dm-row"
+                      onClick={(e) =>
+                        onSelectGuild(g.id, e.ctrlKey || e.metaKey)
+                      }
+                      onAuxClick={(e) => {
+                        if (e.button === 1) {
+                          e.preventDefault();
+                          onSelectGuild(g.id, true);
+                        }
+                      }}
+                    >
+                      <span className="dm-avatar-wrap">
+                        {g.icon_url ? (
+                          <img
+                            className="dm-avatar fav-guild-avatar"
+                            src={g.icon_url}
+                            alt=""
+                            loading="lazy"
+                          />
+                        ) : (
+                          <span className="dm-avatar-fallback fav-guild-avatar">
+                            {g.name.slice(0, 2).toUpperCase()}
+                          </span>
+                        )}
+                      </span>
+                      <span className="dm-meta">
+                        <span className="dm-title">{g.name}</span>
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      className="fav-row-unstar"
+                      onClick={() => onToggleFavoriteGuild(g.id)}
+                      title="Remove from Favorites"
+                      aria-label={`Remove ${g.name} from Favorites`}
+                    >
+                      <IconStar size={14} filled />
+                    </button>
+                  </div>
+                ))}
+              </>
+            )}
+
+            {favoriteGroups.length > 0 && (
+              <>
+                <div className="sidebar-section-header">
+                  <span>FAVORITE GROUPS — {favoriteGroups.length}</span>
+                </div>
+                {favoriteGroups.map((dm) => renderDmRow(dm, false, true))}
+              </>
+            )}
+
+            {favoriteDirects.length > 0 && (
+              <>
+                <div className="sidebar-section-header">
+                  <span>FAVORITE DMS — {favoriteDirects.length}</span>
+                </div>
+                {favoriteDirects.map((dm) => renderDmRow(dm, false, true))}
+              </>
+            )}
+          </>
+        )}
+      </div>
+    );
+  }
+
+  function renderHomeSidebar() {
+    return (
+      <div className="sidebar-scroll">
+        {/* Screenshot 3: Friends & Message Requests top navigation */}
+        <button
+          type="button"
+          className={
+            showingFriends
+              ? "home-nav-row home-nav-row-active"
+              : "home-nav-row"
+          }
+          onClick={onSelectFriends}
+        >
+          <span className="home-nav-icon" aria-hidden="true">
+            <IconUsers size={20} />
+          </span>
+          <span className="home-nav-label">Friends</span>
+          {pendingCount > 0 && (
+            <span className="count-pill count-pill-mention count-pill-nav">
+              {pendingCount > 99 ? "99+" : pendingCount}
+            </span>
+          )}
+        </button>
+
+        <button
+          type="button"
+          className={
+            showingRequests
+              ? "home-nav-row home-nav-row-active"
+              : "home-nav-row"
+          }
+          onClick={onSelectRequests}
+        >
+          <span className="home-nav-icon" aria-hidden="true">
+            <IconMail size={20} />
+          </span>
+          <span className="home-nav-label">Message Requests</span>
+          {messageRequestCount > 0 && (
+            <span className="count-pill count-pill-mention count-pill-nav">
+              {messageRequestCount > 99 ? "99+" : messageRequestCount}
+            </span>
+          )}
+        </button>
+
+        {pinnedDms.length > 0 && (
+          <>
+            <div className="sidebar-section-header">
+              <span>PINNED — {pinnedDms.length}</span>
+            </div>
+            {pinnedDms.map((dm) => renderDmRow(dm, true))}
+          </>
+        )}
+
+        <div className="sidebar-section-header">
+          <span>DIRECT MESSAGES</span>
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={onOpenGroupModal}
+            title="Create Group DM"
+            aria-label="Create Group DM"
+          >
+            +
+          </button>
+        </div>
+
+        {isInitialLoading ? (
+          <div className="sidebar-skeletons" aria-busy="true">
+            {Array.from({ length: 8 }).map((_, i) => (
+              <div key={i} className="skel-dm-row">
+                <span className="skel-circle" />
+                <span
+                  className={
+                    i % 2 === 0 ? "skel-line skel-w-60" : "skel-line skel-w-75"
+                  }
+                />
+              </div>
+            ))}
+          </div>
+        ) : unpinnedDms.length === 0 && pinnedDms.length === 0 ? (
+          <div className="sidebar-empty">
+            <span>No conversations yet</span>
+          </div>
+        ) : (
+          unpinnedDms.map((dm) => renderDmRow(dm, false))
+        )}
+      </div>
+    );
+  }
+
+  const displayName = displayNameOf(currentUser);
+  const handle = handleOf(currentUser);
+  const otherAccounts = savedAccounts.filter((a) => a.id !== currentUser.id);
+
+  return (
+    <aside
+      className="sidebar"
+      aria-label={
+        showingFavorites
+          ? "Favorites"
+          : selectedGuild
+          ? selectedGuild.name
+          : "Direct Messages"
+      }
+    >
+      <header className="pane-header sidebar-header">
+        {!selectedGuild && !showingFavorites ? (
+          /* Screenshot 3: Top "Find or start a conversation" quick-switcher button */
+          <button
+            type="button"
+            className="quick-find-btn"
+            onClick={onOpenQuickSwitcher}
+            title="Quick Switcher (Ctrl+K)"
+          >
+            Find or start a conversation
+          </button>
+        ) : (
+          <>
+            <span className="sidebar-heading sidebar-heading-with-icon">
+              {showingFavorites ? (
+                <>
+                  <IconStar size={15} filled />
+                  <span>Favorites</span>
+                </>
+              ) : (
+                selectedGuild?.name
+              )}
+            </span>
+            {selectedGuild && hiddenCount > 0 && (
+              <button
+                type="button"
+                className={
+                  showHiddenChannels
+                    ? "hidden-ch-toggle hidden-ch-toggle-on"
+                    : "hidden-ch-toggle"
+                }
+                onClick={onToggleShowHidden}
+                title={
+                  showHiddenChannels
+                    ? `Showing ${hiddenCount} locked/hidden channel${
+                        hiddenCount === 1 ? "" : "s"
+                      } (click to hide)`
+                    : `Show ${hiddenCount} locked/hidden channel${
+                        hiddenCount === 1 ? "" : "s"
+                      }`
+                }
+              >
+                <IconLock size={11} />
+                <span>{hiddenCount}</span>
+              </button>
+            )}
+          </>
+        )}
+      </header>
+
+      {showingFavorites
+        ? renderFavoritesSidebar()
+        : selectedGuild
+        ? renderServerChannels(selectedGuild)
+        : renderHomeSidebar()}
+
+      <footer className="user-bar" ref={switcherRef}>
+        {switcherOpen && (
+          <div
+            className="account-switcher-popover"
+            role="dialog"
+            aria-label="Account Switcher"
+          >
+            <div className="switcher-section-label">CURRENT ACCOUNT</div>
+            <div className="switcher-current-row">
+              <button
+                type="button"
+                className="switcher-profile-btn"
+                onClick={() => {
+                  onOpenUserProfile(currentUser, selectedGuild?.id ?? null);
+                  setSwitcherOpen(false);
+                }}
+              >
+                <img
+                  className="dm-avatar"
+                  src={currentUser.avatar_url}
+                  alt=""
+                />
+                <span className="switcher-identity">
+                  <span className="switcher-name">{displayName}</span>
+                  <span className="switcher-handle">{handle}</span>
+                </span>
+                <span className="switcher-active-tag">Profile</span>
+              </button>
+            </div>
+
+            {otherAccounts.length > 0 && (
+              <>
+                <div className="switcher-section-label">SWITCH ACCOUNT</div>
+                <div className="switcher-list">
+                  {otherAccounts.map((acc) => {
+                    const busy = switchingAccountId === acc.id;
+                    return (
+                      <div key={acc.id} className="switcher-account-row">
+                        <button
+                          type="button"
+                          className="switcher-account-btn"
+                          onClick={() => {
+                            setSwitcherOpen(false);
+                            onSwitchAccount(acc.id);
+                          }}
+                          disabled={switchingAccountId !== null}
+                        >
+                          <img
+                            className="dm-avatar"
+                            src={acc.avatar_url}
+                            alt=""
+                          />
+                          <span className="switcher-identity">
+                            <span className="switcher-name">
+                              {displayNameOf(acc)}
+                            </span>
+                            <span className="switcher-handle">
+                              {busy ? "Switching…" : handleOf(acc)}
+                            </span>
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          onClick={() => onRemoveSavedAccount(acc.id)}
+                          title="Forget saved account"
+                          aria-label={`Remove ${acc.username}`}
+                        >
+                          ×
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              </>
+            )}
+
+            <div className="ctx-divider" />
+
+            {tokenMode ? (
+              <form className="switcher-token-form" onSubmit={handleTokenAdd}>
+                <input
+                  type="password"
+                  className="text-input text-input-mono"
+                  value={tokenInput}
+                  onChange={(e) => setTokenInput(e.target.value)}
+                  placeholder="Paste account token…"
+                  autoFocus
+                  disabled={tokenBusy}
+                />
+                {tokenError && <p className="switcher-error">{tokenError}</p>}
+                <div className="switcher-token-actions">
+                  <button
+                    type="button"
+                    className="discreet-link"
+                    onClick={() => {
+                      setTokenMode(false);
+                      setTokenError(null);
+                    }}
+                  >
+                    Back
+                  </button>
+                  <button
+                    type="submit"
+                    className="btn-cta btn-cta-xs"
+                    disabled={tokenBusy || !tokenInput.trim()}
+                  >
+                    {tokenBusy ? "Signing in…" : "Sign in"}
+                  </button>
+                </div>
+              </form>
+            ) : (
+              <div className="switcher-footer-actions">
+                <button
+                  type="button"
+                  className="ctx-item"
+                  onClick={() => {
+                    setSwitcherOpen(false);
+                    onAddAccount();
+                  }}
+                >
+                  + Add Account (Discord Login)
+                </button>
+                <button
+                  type="button"
+                  className="ctx-item"
+                  onClick={() => setTokenMode(true)}
+                >
+                  + Add Account with Token
+                </button>
+                <div className="ctx-divider" />
+                <button
+                  type="button"
+                  className="ctx-item ctx-item-danger"
+                  onClick={() => {
+                    setSwitcherOpen(false);
+                    onLogout();
+                  }}
+                  disabled={isLoggingOut}
+                >
+                  {isLoggingOut ? "Signing out…" : "Log Out"}
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
+        <button
+          type="button"
+          className="user-bar-profile user-bar-trigger"
+          onClick={() => setSwitcherOpen((prev) => !prev)}
+          title="Switch accounts or view profile"
+          aria-expanded={switcherOpen}
+        >
+          <span className="user-bar-avatar-wrap">
+            <img
+              className="user-bar-avatar"
+              src={currentUser.avatar_url}
+              alt=""
+            />
+            <span
+              className={`presence-dot ${
+                gatewayState === "connected"
+                  ? "presence-online"
+                  : gatewayState === "error"
+                  ? "presence-dnd"
+                  : "presence-idle"
+              }`}
+              title={`Gateway: ${gatewayState}`}
+            />
+          </span>
+          <div className="user-bar-identity">
+            <span className="user-bar-name">{displayName}</span>
+            <span className="user-bar-handle">{handle}</span>
+          </div>
+          <span className="user-bar-caret" aria-hidden="true">
+            {switcherOpen ? "▾" : "▴"}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          className="btn-ghost btn-ghost-sm"
+          onClick={onLogout}
+          disabled={isLoggingOut}
+          title="Sign out"
+        >
+          {isLoggingOut ? "…" : "Logout"}
+        </button>
+      </footer>
+    </aside>
+  );
+});

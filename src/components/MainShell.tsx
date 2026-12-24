@@ -1,0 +1,2663 @@
+import {
+  DragEvent,
+  FormEvent,
+  MouseEvent as ReactMouseEvent,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import {
+  CustomEmoji,
+  DiscordUser,
+  DmChannel,
+  GatewayEvent,
+  GifResult,
+  GuildFolder,
+  GuildNotificationSettings,
+  GuildSticker,
+  GuildSummary,
+  Message,
+  ReadStateEntry,
+  ReadySnapshot,
+  Relationship,
+  SavedAccountSummary,
+  UserActivity,
+  UserSummary,
+  ackMessage,
+  blockUser,
+  closeDmChannel,
+  createChannelInvite,
+  displayNameOf,
+  formatDmTitle,
+  formatError,
+  getDmAvatar,
+  getFavoriteGifs,
+  getGuildChannels,
+  isSnowflakeNewer,
+  leaveGuild,
+  listSavedAccounts,
+  loginWithToken,
+  logout,
+  onGatewayEvent,
+  openDm,
+  prefetchChannelMessages,
+  removeRelationship,
+  removeSavedAccount,
+  saveGuildFolders,
+  sendDesktopNotification,
+  sendFriendRequest,
+  sendMessage,
+  setDmMuted,
+  setUserNote,
+  startAddAccountLogin,
+  startGateway,
+  stopGateway,
+  switchAccount,
+  toggleFavoriteGif,
+  updateGuildNickname,
+  updateGuildSettings,
+} from "../lib/api";
+import { ChatView } from "./ChatView";
+import { FriendsView } from "./FriendsView";
+import { IconHash, IconMail, IconStar, IconUsers } from "./Icons";
+import { GuildUnreadState, ServerRail } from "./ServerRail";
+import { Sidebar } from "./Sidebar";
+import {
+  UserContextMenu,
+  UserContextMenuState,
+  UserProfileModal,
+} from "./UserProfileModal";
+
+interface MainShellProps {
+  user: DiscordUser;
+  animateEntrance?: boolean;
+  onLogout: () => void;
+  onAccountSwitched: (user: DiscordUser) => void;
+}
+
+type ActiveView =
+  | { kind: "friends" }
+  | { kind: "requests" }
+  | { kind: "favorites" }
+  | { kind: "dm"; channelId: string }
+  | { kind: "guild"; guildId: string; channelId: string | null };
+
+interface WorkspaceTab {
+  id: string;
+  view: ActiveView;
+}
+
+interface LocalPrefs {
+  pinnedDmIds: string[];
+  favoriteGuildIds: string[];
+  favoriteDmIds: string[];
+  friendNicknames: Record<string, string>;
+  ignoredUserIds: string[];
+  mutedDmIds: string[];
+}
+
+const DEFAULT_PREFS: LocalPrefs = {
+  pinnedDmIds: [],
+  favoriteGuildIds: [],
+  favoriteDmIds: [],
+  friendNicknames: {},
+  ignoredUserIds: [],
+  mutedDmIds: [],
+};
+
+const SHOW_HIDDEN_KEY = "discclient_show_hidden_channels";
+
+function loadPrefs(userId: string): LocalPrefs {
+  try {
+    const raw = window.localStorage.getItem(`discclient_v3_prefs_${userId}`);
+    if (!raw) return DEFAULT_PREFS;
+    const parsed = JSON.parse(raw) as Partial<LocalPrefs>;
+    return {
+      pinnedDmIds: Array.isArray(parsed.pinnedDmIds) ? parsed.pinnedDmIds : [],
+      favoriteGuildIds: Array.isArray(parsed.favoriteGuildIds)
+        ? parsed.favoriteGuildIds
+        : [],
+      favoriteDmIds: Array.isArray(parsed.favoriteDmIds)
+        ? parsed.favoriteDmIds
+        : [],
+      friendNicknames:
+        parsed.friendNicknames && typeof parsed.friendNicknames === "object"
+          ? parsed.friendNicknames
+          : {},
+      ignoredUserIds: Array.isArray(parsed.ignoredUserIds)
+        ? parsed.ignoredUserIds
+        : [],
+      mutedDmIds: Array.isArray(parsed.mutedDmIds) ? parsed.mutedDmIds : [],
+    };
+  } catch {
+    return DEFAULT_PREFS;
+  }
+}
+
+function savePrefs(userId: string, prefs: LocalPrefs) {
+  try {
+    window.localStorage.setItem(
+      `discclient_v3_prefs_${userId}`,
+      JSON.stringify(prefs)
+    );
+  } catch {
+    // Ignore storage quota restrictions.
+  }
+}
+
+function viewsEqual(a: ActiveView, b: ActiveView): boolean {
+  if (a.kind !== b.kind) return false;
+  if (a.kind === "dm" && b.kind === "dm") return a.channelId === b.channelId;
+  if (a.kind === "guild" && b.kind === "guild") {
+    return a.guildId === b.guildId && a.channelId === b.channelId;
+  }
+  return true;
+}
+
+function sortDmsByRecent(list: DmChannel[]): DmChannel[] {
+  return [...list].sort((a, b) => {
+    const aVal = a.last_message_id ? BigInt(a.last_message_id) : 0n;
+    const bVal = b.last_message_id ? BigInt(b.last_message_id) : 0n;
+    if (aVal === bVal) return 0;
+    return bVal > aVal ? 1 : -1;
+  });
+}
+
+export function MainShell({
+  user,
+  animateEntrance = false,
+  onLogout,
+  onAccountSwitched,
+}: MainShellProps) {
+  const [guilds, setGuilds] = useState<GuildSummary[]>([]);
+  const [guildFolders, setGuildFolders] = useState<GuildFolder[]>([]);
+  const [privateChannels, setPrivateChannels] = useState<DmChannel[]>([]);
+  const [relationships, setRelationships] = useState<Relationship[]>([]);
+  const [presences, setPresences] = useState<Record<string, string>>({});
+  const [activities, setActivities] = useState<Record<string, UserActivity[]>>(
+    {}
+  );
+  const [readStates, setReadStates] = useState<Record<string, ReadStateEntry>>(
+    {}
+  );
+  const [mutedGuildIds, setMutedGuildIds] = useState<Set<string>>(
+    () => new Set()
+  );
+  const [guildSettings, setGuildSettings] = useState<
+    Record<string, GuildNotificationSettings>
+  >({});
+  const [notes, setNotes] = useState<Record<string, string>>({});
+  const [typingByChannel, setTypingByChannel] = useState<
+    Record<string, Record<string, number>>
+  >({});
+
+  const [messagesByChannel, setMessagesByChannel] = useState<
+    Record<string, Message[]>
+  >({});
+  const [draftsByChannel, setDraftsByChannel] = useState<
+    Record<string, string>
+  >({});
+
+  // Persisted per-user preferences (pins, favorites, friend nicknames, ignored users, muted DMs)
+  const [prefs, setPrefs] = useState<LocalPrefs>(() => loadPrefs(user.id));
+  const [showHiddenChannels, setShowHiddenChannels] = useState(() => {
+    try {
+      const stored = window.localStorage.getItem(SHOW_HIDDEN_KEY);
+      return stored === null ? true : stored === "1";
+    } catch {
+      return true;
+    }
+  });
+
+  // Browser-style Tab System
+  const [tabs, setTabs] = useState<WorkspaceTab[]>([
+    { id: "tab-home", view: { kind: "friends" } },
+  ]);
+  const [activeTabId, setActiveTabId] = useState("tab-home");
+  const [draggingTabId, setDraggingTabId] = useState<string | null>(null);
+
+  const activeTab = useMemo(
+    () => tabs.find((t) => t.id === activeTabId) ?? tabs[0],
+    [tabs, activeTabId]
+  );
+  const view = activeTab.view;
+
+  // Quick Switcher ("Find or start a conversation" / Ctrl+K / Ctrl+T)
+  const [quickOpen, setQuickOpen] = useState<null | { openInNewTab: boolean }>(
+    null
+  );
+  const [quickQuery, setQuickQuery] = useState("");
+  const [quickIndex, setQuickIndex] = useState(0);
+
+  // Small inline modals for Note & Friend Nickname + floating action toast
+  const [noteModal, setNoteModal] = useState<{
+    user: UserSummary;
+    draft: string;
+    busy: boolean;
+  } | null>(null);
+  const [friendNickModal, setFriendNickModal] = useState<{
+    user: UserSummary;
+    draft: string;
+  } | null>(null);
+  const [actionToast, setActionToast] = useState<{
+    id: number;
+    text: string;
+  } | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+  const prewarmedTopDmsRef = useRef(false);
+
+  const [gatewayState, setGatewayState] = useState("connecting");
+  const [gatewayError, setGatewayError] = useState<string | null>(null);
+  const [loadingGuildId, setLoadingGuildId] = useState<string | null>(null);
+  const [groupModalOpen, setGroupModalOpen] = useState(false);
+  const [isLoggingOut, setIsLoggingOut] = useState(false);
+
+  // Account switcher
+  const [savedAccounts, setSavedAccounts] = useState<SavedAccountSummary[]>([]);
+  const [switchingAccountId, setSwitchingAccountId] = useState<string | null>(
+    null
+  );
+
+  // User Profile Modal & Context Menu
+  const [profileTarget, setProfileTarget] = useState<{
+    user: UserSummary;
+    guildId: string | null;
+  } | null>(null);
+  const [userMenu, setUserMenu] = useState<UserContextMenuState | null>(null);
+
+  // Shared favorite GIFs
+  const [favoriteGifs, setFavoriteGifs] = useState<GifResult[] | null>(null);
+  const [favGifsLoading, setFavGifsLoading] = useState(false);
+  const [favGifsError, setFavGifsError] = useState<string | null>(null);
+
+  const fetchedGuildsRef = useRef<Set<string>>(new Set());
+  const favPrewarmedRef = useRef(false);
+
+  const showToast = useCallback((text: string) => {
+    setActionToast({ id: Date.now(), text });
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      setActionToast(null);
+      toastTimerRef.current = null;
+    }, 2600);
+  }, []);
+
+  const updatePrefs = useCallback(
+    (updater: (prev: LocalPrefs) => LocalPrefs) => {
+      setPrefs((prev) => {
+        const next = updater(prev);
+        savePrefs(user.id, next);
+        return next;
+      });
+    },
+    [user.id]
+  );
+
+  const favoriteGuildIds = useMemo(
+    () => new Set(prefs.favoriteGuildIds),
+    [prefs.favoriteGuildIds]
+  );
+  const favoriteDmIds = useMemo(
+    () => new Set(prefs.favoriteDmIds),
+    [prefs.favoriteDmIds]
+  );
+  const ignoredUserIds = useMemo(
+    () => new Set(prefs.ignoredUserIds),
+    [prefs.ignoredUserIds]
+  );
+  const mutedDmIds = useMemo(
+    () => new Set(prefs.mutedDmIds),
+    [prefs.mutedDmIds]
+  );
+
+  const activeChannelId =
+    view.kind === "dm"
+      ? view.channelId
+      : view.kind === "guild"
+      ? view.channelId
+      : null;
+
+  const activeChannelIdRef = useRef<string | null>(null);
+  activeChannelIdRef.current = activeChannelId;
+
+  const guildsRef = useRef<GuildSummary[]>([]);
+  guildsRef.current = guilds;
+
+  const mutedGuildsRef = useRef<Set<string>>(mutedGuildIds);
+  mutedGuildsRef.current = mutedGuildIds;
+
+  const mutedDmsRef = useRef<Set<string>>(mutedDmIds);
+  mutedDmsRef.current = mutedDmIds;
+
+  const navigateView = useCallback(
+    (nextView: ActiveView, openInNewTab = false) => {
+      if (openInNewTab) {
+        setTabs((prev) => {
+          const existing = prev.find((t) => viewsEqual(t.view, nextView));
+          if (existing) {
+            setActiveTabId(existing.id);
+            showToast("Switched to existing tab");
+            return prev;
+          }
+          const newId = `tab-${Date.now()}-${Math.random()
+            .toString(36)
+            .slice(2, 6)}`;
+          setActiveTabId(newId);
+          showToast("Opened in new tab");
+          return [...prev, { id: newId, view: nextView }];
+        });
+        return;
+      }
+
+      setTabs((prev) =>
+        prev.map((t) => (t.id === activeTabId ? { ...t, view: nextView } : t))
+      );
+    },
+    [activeTabId]
+  );
+
+  const closeTab = useCallback(
+    (tabId: string) => {
+      setTabs((prev) => {
+        if (prev.length <= 1) return prev;
+        const idx = prev.findIndex((t) => t.id === tabId);
+        if (idx < 0) return prev;
+        const next = prev.filter((t) => t.id !== tabId);
+        if (tabId === activeTabId) {
+          const fallback = next[Math.max(0, idx - 1)] ?? next[0];
+          setActiveTabId(fallback.id);
+        }
+        return next;
+      });
+    },
+    [activeTabId]
+  );
+
+  // Global browser-tab & quick-switcher shortcuts (Ctrl+K, Ctrl+T, Ctrl+W, Ctrl+Tab)
+  useEffect(() => {
+    function onKeyDown(e: KeyboardEvent) {
+      const mod = e.ctrlKey || e.metaKey;
+      if (!mod) return;
+      const key = e.key.toLowerCase();
+      if (key === "k") {
+        e.preventDefault();
+        setQuickQuery("");
+        setQuickIndex(0);
+        setQuickOpen({ openInNewTab: false });
+      } else if (key === "t") {
+        e.preventDefault();
+        setQuickQuery("");
+        setQuickIndex(0);
+        setQuickOpen({ openInNewTab: true });
+      } else if (key === "w" && tabs.length > 1) {
+        e.preventDefault();
+        closeTab(activeTabId);
+      } else if (e.key === "Tab" && tabs.length > 1) {
+        e.preventDefault();
+        const idx = tabs.findIndex((t) => t.id === activeTabId);
+        const step = e.shiftKey ? -1 : 1;
+        const next = tabs[(idx + step + tabs.length) % tabs.length];
+        setActiveTabId(next.id);
+      }
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [tabs, activeTabId, closeTab]);
+
+  useEffect(() => {
+    void listSavedAccounts()
+      .then(setSavedAccounts)
+      .catch(() => {});
+  }, [user.id]);
+
+  // Prune expired typing indicators every 2s.
+  useEffect(() => {
+    const interval = window.setInterval(() => {
+      const now = Date.now();
+      setTypingByChannel((prev) => {
+        let changed = false;
+        const next: Record<string, Record<string, number>> = {};
+        for (const [chId, users] of Object.entries(prev)) {
+          const kept: Record<string, number> = {};
+          for (const [uid, exp] of Object.entries(users)) {
+            if (exp > now) kept[uid] = exp;
+            else changed = true;
+          }
+          if (Object.keys(kept).length > 0) next[chId] = kept;
+        }
+        return changed ? next : prev;
+      });
+    }, 2000);
+    return () => window.clearInterval(interval);
+  }, []);
+
+  const loadFavoriteGifs = useCallback((forceRefresh: boolean) => {
+    setFavGifsLoading(true);
+    setFavGifsError(null);
+    void getFavoriteGifs(forceRefresh)
+      .then((list) => setFavoriteGifs(list))
+      .catch((err) => setFavGifsError(formatError(err)))
+      .finally(() => setFavGifsLoading(false));
+  }, []);
+
+  const handleToggleFavoriteGif = useCallback(
+    (gif: GifResult, nextFav: boolean) => {
+      setFavoriteGifs((prev) => {
+        const list = prev ?? [];
+        const filtered = list.filter(
+          (g) => g.send_url !== gif.send_url && g.preview_url !== gif.preview_url
+        );
+        return nextFav ? [gif, ...filtered] : filtered;
+      });
+      void toggleFavoriteGif(gif, nextFav)
+        .then((synced) => setFavoriteGifs(synced))
+        .catch((err) => setFavGifsError(formatError(err)));
+    },
+    []
+  );
+
+  useEffect(() => {
+    if (gatewayState !== "connected" || favPrewarmedRef.current) return;
+    favPrewarmedRef.current = true;
+    loadFavoriteGifs(false);
+  }, [gatewayState, loadFavoriteGifs]);
+
+  // Gently pre-warm the top 2 pinned or most-recent DMs after READY so clicking them is 0 ms.
+  useEffect(() => {
+    if (
+      gatewayState !== "connected" ||
+      prewarmedTopDmsRef.current ||
+      privateChannels.length === 0
+    ) {
+      return;
+    }
+    prewarmedTopDmsRef.current = true;
+    const pinnedFirst = [
+      ...prefs.pinnedDmIds.filter((id) =>
+        privateChannels.some((d) => d.id === id)
+      ),
+      ...privateChannels
+        .filter((d) => !d.is_message_request)
+        .map((d) => d.id),
+    ];
+    const uniqueTop = Array.from(new Set(pinnedFirst)).slice(0, 2);
+    const timers: number[] = [];
+    uniqueTop.forEach((chId, idx) => {
+      timers.push(
+        window.setTimeout(() => {
+          void prefetchChannelMessages(chId).catch(() => {});
+        }, 350 + idx * 350)
+      );
+    });
+    return () => timers.forEach((t) => window.clearTimeout(t));
+  }, [gatewayState, privateChannels, prefs.pinnedDmIds]);
+
+  const markChannelRead = useCallback(
+    (channelId: string, latestMessageId: string | null | undefined) => {
+      setReadStates((prev) => ({
+        ...prev,
+        [channelId]: {
+          channel_id: channelId,
+          last_message_id:
+            latestMessageId ?? prev[channelId]?.last_message_id ?? null,
+          mention_count: 0,
+        },
+      }));
+      if (latestMessageId) {
+        void ackMessage(channelId, latestMessageId).catch(() => {});
+      }
+    },
+    []
+  );
+
+  const applySnapshot = useCallback((snap: ReadySnapshot) => {
+    setGuilds(snap.guilds);
+    setGuildFolders(snap.guild_folders);
+    setPrivateChannels(sortDmsByRecent(snap.private_channels));
+    setRelationships(snap.relationships);
+    setPresences(snap.presences);
+    setActivities(snap.activities ?? {});
+    const rsMap: Record<string, ReadStateEntry> = {};
+    for (const entry of snap.read_states ?? []) {
+      rsMap[entry.channel_id] = entry;
+    }
+    setReadStates(rsMap);
+    setMutedGuildIds(new Set(snap.muted_guilds ?? []));
+    setGuildSettings(snap.guild_settings ?? {});
+    setNotes(snap.notes ?? {});
+    setGatewayState("connected");
+    setGatewayError(null);
+  }, []);
+
+  const upsertMessage = useCallback(
+    (message: Message, fromGateway = false) => {
+      setMessagesByChannel((prev) => {
+        const existing = prev[message.channel_id] ?? [];
+        const idx = existing.findIndex((m) => m.id === message.id);
+        if (idx >= 0) {
+          const next = [...existing];
+          next[idx] = message;
+          return { ...prev, [message.channel_id]: next };
+        }
+        return { ...prev, [message.channel_id]: [...existing, message] };
+      });
+
+      if (!message.pending) {
+        setPrivateChannels((prev) => {
+          const idx = prev.findIndex((dm) => dm.id === message.channel_id);
+          if (idx < 0) return prev;
+          const updated = { ...prev[idx], last_message_id: message.id };
+          const rest = prev.filter((_, i) => i !== idx);
+          return [updated, ...rest];
+        });
+
+        if (message.guild_id) {
+          setGuilds((prev) =>
+            prev.map((g) => {
+              if (g.id !== message.guild_id) return g;
+              return {
+                ...g,
+                channels: g.channels.map((c) =>
+                  c.id === message.channel_id
+                    ? { ...c, last_message_id: message.id }
+                    : c
+                ),
+              };
+            })
+          );
+        }
+
+        setTypingByChannel((prev) => {
+          const ch = prev[message.channel_id];
+          if (!ch || !(message.author.id in ch)) return prev;
+          const nextCh = { ...ch };
+          delete nextCh[message.author.id];
+          return { ...prev, [message.channel_id]: nextCh };
+        });
+
+        if (fromGateway && message.author.id !== user.id) {
+          const isDm = !message.guild_id;
+          const isPinged =
+            isDm ||
+            Boolean(message.mention_everyone) ||
+            (message.mentions?.some((u) => u.id === user.id) ?? false) ||
+            message.content.includes(`<@${user.id}>`) ||
+            message.content.includes(`<@!${user.id}>`) ||
+            /\B@(?:everyone|here)\b/.test(message.content);
+
+          const isViewingFocused =
+            activeChannelIdRef.current === message.channel_id &&
+            document.hasFocus();
+
+          if (isViewingFocused) {
+            markChannelRead(message.channel_id, message.id);
+          } else {
+            if (isPinged) {
+              setReadStates((prev) => {
+                const curr = prev[message.channel_id];
+                return {
+                  ...prev,
+                  [message.channel_id]: {
+                    channel_id: message.channel_id,
+                    last_message_id: curr?.last_message_id ?? null,
+                    mention_count: (curr?.mention_count ?? 0) + 1,
+                  },
+                };
+              });
+            }
+
+            const isMutedTarget = isDm
+              ? mutedDmsRef.current.has(message.channel_id)
+              : message.guild_id !== null &&
+                mutedGuildsRef.current.has(message.guild_id);
+
+            if (isPinged && !isMutedTarget) {
+              const authorName = displayNameOf(message.author);
+              let notifTitle = authorName;
+              if (message.guild_id) {
+                const g = guildsRef.current.find(
+                  (x) => x.id === message.guild_id
+                );
+                const ch = g?.channels.find(
+                  (c) => c.id === message.channel_id
+                );
+                if (ch) notifTitle = `${authorName} in #${ch.name}`;
+              }
+              const notifBody =
+                message.content.trim() ||
+                (message.attachments.length > 0
+                  ? `Sent ${message.attachments[0].filename}`
+                  : "Sent a message");
+              void sendDesktopNotification(notifTitle, notifBody).catch(
+                () => {}
+              );
+            }
+          }
+        }
+      }
+    },
+    [markChannelRead, user.id]
+  );
+
+  const replaceOptimisticMessage = useCallback(
+    (tempId: string, confirmed: Message) => {
+      setMessagesByChannel((prev) => {
+        const existing = prev[confirmed.channel_id] ?? [];
+        const alreadyConfirmed = existing.some((m) => m.id === confirmed.id);
+        const next = alreadyConfirmed
+          ? existing
+              .filter((m) => m.id !== tempId)
+              .map((m) => (m.id === confirmed.id ? confirmed : m))
+          : existing.map((m) => (m.id === tempId ? confirmed : m));
+        if (!alreadyConfirmed && !next.some((m) => m.id === confirmed.id)) {
+          next.push(confirmed);
+        }
+        return { ...prev, [confirmed.channel_id]: next };
+      });
+    },
+    []
+  );
+
+  const setChannelMessages = useCallback(
+    (channelId: string, messages: Message[]) => {
+      setMessagesByChannel((prev) => ({ ...prev, [channelId]: messages }));
+      if (activeChannelIdRef.current === channelId && messages.length > 0) {
+        const last = messages[messages.length - 1];
+        if (!last.pending) {
+          markChannelRead(channelId, last.id);
+        }
+      }
+    },
+    [markChannelRead]
+  );
+
+  const prependChannelMessages = useCallback(
+    (channelId: string, older: Message[]) => {
+      setMessagesByChannel((prev) => {
+        const existing = prev[channelId] ?? [];
+        const existingIds = new Set(existing.map((m) => m.id));
+        const uniqueOlder = older.filter((m) => !existingIds.has(m.id));
+        return { ...prev, [channelId]: [...uniqueOlder, ...existing] };
+      });
+    },
+    []
+  );
+
+  const removeMessage = useCallback((channelId: string, messageId: string) => {
+    setMessagesByChannel((prev) => {
+      const existing = prev[channelId];
+      if (!existing) return prev;
+      return {
+        ...prev,
+        [channelId]: existing.filter((m) => m.id !== messageId),
+      };
+    });
+  }, []);
+
+  const setChannelDraft = useCallback((channelId: string, value: string) => {
+    setDraftsByChannel((prev) => {
+      if (!value) {
+        if (!(channelId in prev)) return prev;
+        const next = { ...prev };
+        delete next[channelId];
+        return next;
+      }
+      return { ...prev, [channelId]: value };
+    });
+  }, []);
+
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+
+    function handleEvent(event: GatewayEvent) {
+      if (disposed) return;
+      switch (event.type) {
+        case "status":
+          setGatewayState(event.state);
+          setGatewayError(event.message);
+          break;
+        case "ready":
+          applySnapshot(event);
+          break;
+        case "guild_folders_update":
+          setGuildFolders(event.guild_folders);
+          break;
+        case "message_create":
+          upsertMessage(event.message, true);
+          break;
+        case "message_update":
+          setMessagesByChannel((prev) => {
+            const list = prev[event.update.channel_id];
+            if (!list) return prev;
+            return {
+              ...prev,
+              [event.update.channel_id]: list.map((m) =>
+                m.id === event.update.id
+                  ? {
+                      ...m,
+                      content: event.update.content ?? m.content,
+                      edited_timestamp:
+                        event.update.edited_timestamp ?? m.edited_timestamp,
+                      embeds:
+                        event.update.embeds !== undefined &&
+                        event.update.embeds !== null
+                          ? event.update.embeds
+                          : m.embeds,
+                    }
+                  : m
+              ),
+            };
+          });
+          break;
+        case "reaction_update":
+          setMessagesByChannel((prev) => {
+            const list = prev[event.channel_id];
+            if (!list) return prev;
+            const isSelf = event.user_id === user.id;
+            return {
+              ...prev,
+              [event.channel_id]: list.map((m) => {
+                if (m.id !== event.message_id) return m;
+                const current = m.reactions ?? [];
+                const idx = current.findIndex(
+                  (r) =>
+                    (r.emoji_id ?? null) === (event.emoji_id ?? null) &&
+                    r.emoji_name === event.emoji_name
+                );
+                if (event.added) {
+                  if (idx >= 0) {
+                    const next = [...current];
+                    next[idx] = {
+                      ...next[idx],
+                      count: next[idx].count + 1,
+                      me: isSelf ? true : next[idx].me,
+                    };
+                    return { ...m, reactions: next };
+                  }
+                  return {
+                    ...m,
+                    reactions: [
+                      ...current,
+                      {
+                        emoji_id: event.emoji_id,
+                        emoji_name: event.emoji_name,
+                        emoji_animated: event.emoji_animated,
+                        count: 1,
+                        me: isSelf,
+                      },
+                    ],
+                  };
+                } else {
+                  if (idx < 0) return m;
+                  const next = [...current];
+                  const nextCount = next[idx].count - 1;
+                  if (nextCount <= 0) next.splice(idx, 1);
+                  else {
+                    next[idx] = {
+                      ...next[idx],
+                      count: nextCount,
+                      me: isSelf ? false : next[idx].me,
+                    };
+                  }
+                  return { ...m, reactions: next };
+                }
+              }),
+            };
+          });
+          break;
+        case "message_delete":
+          removeMessage(event.channel_id, event.id);
+          break;
+        case "channel_create":
+          if (event.dm) {
+            const newDm = event.dm;
+            setPrivateChannels((prev) => {
+              const filtered = prev.filter((c) => c.id !== newDm.id);
+              return sortDmsByRecent([newDm, ...filtered]);
+            });
+          } else if (event.guild_channel && event.guild_channel.guild_id) {
+            const ch = event.guild_channel;
+            setGuilds((prev) =>
+              prev.map((g) => {
+                if (g.id !== ch.guild_id) return g;
+                const filtered = g.channels.filter((c) => c.id !== ch.id);
+                return {
+                  ...g,
+                  channels: [...filtered, ch].sort(
+                    (a, b) => a.position - b.position
+                  ),
+                };
+              })
+            );
+          }
+          break;
+        case "channel_delete":
+          if (event.guild_id) {
+            setGuilds((prev) =>
+              prev.map((g) =>
+                g.id === event.guild_id
+                  ? {
+                      ...g,
+                      channels: g.channels.filter((c) => c.id !== event.id),
+                    }
+                  : g
+              )
+            );
+          } else {
+            setPrivateChannels((prev) =>
+              prev.filter((c) => c.id !== event.id)
+            );
+          }
+          break;
+        case "guild_delete":
+          setGuilds((prev) => prev.filter((g) => g.id !== event.id));
+          break;
+        case "relationship_add":
+          setRelationships((prev) => {
+            const filtered = prev.filter((r) => r.id !== event.relationship.id);
+            return [...filtered, event.relationship];
+          });
+          break;
+        case "relationship_remove":
+          setRelationships((prev) => prev.filter((r) => r.id !== event.id));
+          break;
+        case "presence_update":
+          setPresences((prev) => ({ ...prev, [event.user_id]: event.status }));
+          setActivities((prev) => ({
+            ...prev,
+            [event.user_id]: event.activities ?? [],
+          }));
+          break;
+        case "typing_start":
+          if (event.user_id !== user.id) {
+            setTypingByChannel((prev) => ({
+              ...prev,
+              [event.channel_id]: {
+                ...(prev[event.channel_id] ?? {}),
+                [event.user_id]: Date.now() + 9500,
+              },
+            }));
+          }
+          break;
+        case "message_ack":
+          setReadStates((prev) => ({
+            ...prev,
+            [event.channel_id]: {
+              channel_id: event.channel_id,
+              last_message_id: event.message_id,
+              mention_count: 0,
+            },
+          }));
+          break;
+        case "guild_muted_update":
+          setMutedGuildIds((prev) => {
+            const next = new Set(prev);
+            if (event.muted) next.add(event.guild_id);
+            else next.delete(event.guild_id);
+            return next;
+          });
+          break;
+        case "guild_settings_update":
+          setGuildSettings((prev) => ({
+            ...prev,
+            [event.settings.guild_id]: event.settings,
+          }));
+          break;
+        case "note_update":
+          setNotes((prev) => ({ ...prev, [event.user_id]: event.note }));
+          break;
+      }
+    }
+
+    async function bootGateway() {
+      const cleanup = await onGatewayEvent(handleEvent);
+      if (disposed) {
+        cleanup();
+        return;
+      }
+      unlisten = cleanup;
+
+      try {
+        const cached = await startGateway();
+        if (!disposed && cached) {
+          applySnapshot(cached);
+        }
+      } catch (err) {
+        if (!disposed) {
+          setGatewayState("error");
+          setGatewayError(formatError(err));
+        }
+      }
+    }
+
+    void bootGateway();
+
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [applySnapshot, removeMessage, upsertMessage, user.id]);
+
+  const selectedGuildId = view.kind === "guild" ? view.guildId : null;
+  const selectedGuild = useMemo(
+    () =>
+      selectedGuildId
+        ? guilds.find((g) => g.id === selectedGuildId) ?? null
+        : null,
+    [guilds, selectedGuildId]
+  );
+
+  const pendingIncomingCount = useMemo(
+    () => relationships.filter((r) => r.kind === 3).length,
+    [relationships]
+  );
+
+  const messageRequests = useMemo(
+    () => privateChannels.filter((dm) => dm.is_message_request),
+    [privateChannels]
+  );
+
+  const dmMentionCount = useMemo(
+    () =>
+      privateChannels.reduce(
+        (sum, dm) => sum + (readStates[dm.id]?.mention_count ?? 0),
+        0
+      ),
+    [privateChannels, readStates]
+  );
+
+  const unreadByGuild = useMemo<Record<string, GuildUnreadState>>(() => {
+    const out: Record<string, GuildUnreadState> = {};
+    for (const g of guilds) {
+      let unread = false;
+      let mentions = 0;
+      for (const ch of g.channels) {
+        if (ch.kind !== 0 && ch.kind !== 5) continue;
+        if (ch.can_view === false) continue;
+        const rs = readStates[ch.id];
+        mentions += rs?.mention_count ?? 0;
+        if (
+          ch.id !== activeChannelId &&
+          isSnowflakeNewer(ch.last_message_id, rs?.last_message_id)
+        ) {
+          unread = true;
+        }
+      }
+      if (unread || mentions > 0) {
+        out[g.id] = { unread, mentions };
+      }
+    }
+    return out;
+  }, [guilds, readStates, activeChannelId]);
+
+  const customEmojis = useMemo<CustomEmoji[]>(() => {
+    const ordered: CustomEmoji[] = [];
+    if (selectedGuild) ordered.push(...selectedGuild.emojis);
+    for (const g of guilds) {
+      if (g.id !== selectedGuild?.id) ordered.push(...g.emojis);
+    }
+    return ordered;
+  }, [guilds, selectedGuild]);
+
+  const guildStickers = useMemo<GuildSticker[]>(() => {
+    const ordered: GuildSticker[] = [];
+    if (selectedGuild?.stickers) ordered.push(...selectedGuild.stickers);
+    for (const g of guilds) {
+      if (g.id !== selectedGuild?.id && g.stickers) {
+        ordered.push(...g.stickers);
+      }
+    }
+    return ordered;
+  }, [guilds, selectedGuild]);
+
+  const knownUsers = useMemo<UserSummary[]>(() => {
+    const map = new Map<string, UserSummary>();
+    for (const rel of relationships) map.set(rel.user.id, rel.user);
+    for (const dm of privateChannels) {
+      for (const r of dm.recipients) map.set(r.id, r);
+    }
+    return Array.from(map.values());
+  }, [relationships, privateChannels]);
+
+  const knownUserNameMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const u of knownUsers) map.set(u.id, displayNameOf(u));
+    for (const list of Object.values(messagesByChannel)) {
+      for (const m of list) map.set(m.author.id, displayNameOf(m.author));
+    }
+    return map;
+  }, [knownUsers, messagesByChannel]);
+
+  const activeTypingNames = useMemo(() => {
+    if (!activeChannelId) return [];
+    const entries = typingByChannel[activeChannelId];
+    if (!entries) return [];
+    const now = Date.now();
+    return Object.entries(entries)
+      .filter(([, exp]) => exp > now)
+      .map(([uid]) => knownUserNameMap.get(uid) ?? "Someone");
+  }, [activeChannelId, typingByChannel, knownUserNameMap]);
+
+  // --- Navigation Handlers ---
+
+  const handleSelectHome = useCallback(() => {
+    navigateView({ kind: "friends" }, false);
+  }, [navigateView]);
+
+  const handleSelectRequests = useCallback(() => {
+    navigateView({ kind: "requests" }, false);
+  }, [navigateView]);
+
+  const handleSelectFavorites = useCallback(() => {
+    navigateView({ kind: "favorites" }, false);
+  }, [navigateView]);
+
+  const handleOpenGroupModal = useCallback(() => {
+    navigateView({ kind: "friends" }, false);
+    setGroupModalOpen(true);
+  }, [navigateView]);
+
+  const handleSelectGuild = useCallback(
+    async (guildId: string, openInNewTab = false) => {
+      const guild = guilds.find((g) => g.id === guildId);
+      const firstViewable =
+        guild?.channels.find(
+          (c) => (c.kind === 0 || c.kind === 5) && c.can_view !== false
+        ) ?? guild?.channels.find((c) => c.kind === 0 || c.kind === 5);
+
+      navigateView(
+        { kind: "guild", guildId, channelId: firstViewable?.id ?? null },
+        openInNewTab
+      );
+
+      if (firstViewable && firstViewable.can_view !== false) {
+        markChannelRead(firstViewable.id, firstViewable.last_message_id);
+      }
+
+      if (
+        !fetchedGuildsRef.current.has(guildId) &&
+        (!guild || guild.channels.length === 0)
+      ) {
+        setLoadingGuildId(guildId);
+        try {
+          const channels = await getGuildChannels(guildId);
+          fetchedGuildsRef.current.add(guildId);
+          setGuilds((prev) =>
+            prev.map((g) => (g.id === guildId ? { ...g, channels } : g))
+          );
+          const initial = channels.find((c) => c.kind === 0 || c.kind === 5);
+          if (initial) {
+            setTabs((prev) =>
+              prev.map((t) =>
+                t.view.kind === "guild" &&
+                t.view.guildId === guildId &&
+                !t.view.channelId
+                  ? {
+                      ...t,
+                      view: { kind: "guild", guildId, channelId: initial.id },
+                    }
+                  : t
+              )
+            );
+          }
+        } catch (err) {
+          setGatewayError(formatError(err));
+        } finally {
+          setLoadingGuildId((curr) => (curr === guildId ? null : curr));
+        }
+      }
+    },
+    [guilds, markChannelRead, navigateView]
+  );
+
+  const handleSelectChannel = useCallback(
+    (channelId: string, openInNewTab = false) => {
+      const dm = privateChannels.find((d) => d.id === channelId);
+      if (dm) {
+        markChannelRead(dm.id, dm.last_message_id);
+        navigateView({ kind: "dm", channelId }, openInNewTab);
+        return;
+      }
+
+      if (view.kind === "guild") {
+        const g = guildsRef.current.find((x) => x.id === view.guildId);
+        const ch = g?.channels.find((c) => c.id === channelId);
+        if (ch && ch.can_view !== false) {
+          markChannelRead(ch.id, ch.last_message_id);
+        }
+        navigateView(
+          { kind: "guild", guildId: view.guildId, channelId },
+          openInNewTab
+        );
+      }
+    },
+    [markChannelRead, navigateView, privateChannels, view]
+  );
+
+  const handleOpenDmChannel = useCallback(
+    (dm: DmChannel, openInNewTab = false) => {
+      setPrivateChannels((prev) => {
+        const filtered = prev.filter((c) => c.id !== dm.id);
+        return sortDmsByRecent([dm, ...filtered]);
+      });
+      navigateView({ kind: "dm", channelId: dm.id }, openInNewTab);
+      markChannelRead(dm.id, dm.last_message_id);
+    },
+    [markChannelRead, navigateView]
+  );
+
+  const handleMessageUserById = useCallback(
+    async (targetUserId: string) => {
+      const existing = privateChannels.find(
+        (dm) => dm.kind === 1 && dm.recipients.some((r) => r.id === targetUserId)
+      );
+      if (existing) {
+        handleOpenDmChannel(existing);
+        return;
+      }
+      try {
+        showToast("Opening conversation…");
+        const dm = await openDm(targetUserId);
+        handleOpenDmChannel(dm);
+      } catch (err) {
+        setGatewayError(formatError(err));
+      }
+    },
+    [privateChannels, handleOpenDmChannel, showToast]
+  );
+
+  // --- Pins, Favorites, Notes, Nicknames, Server & User Actions ---
+
+  const handleTogglePinDm = useCallback(
+    (channelId: string) => {
+      let nowPinned = false;
+      updatePrefs((prev) => {
+        const exists = prev.pinnedDmIds.includes(channelId);
+        nowPinned = !exists;
+        return {
+          ...prev,
+          pinnedDmIds: exists
+            ? prev.pinnedDmIds.filter((id) => id !== channelId)
+            : [channelId, ...prev.pinnedDmIds],
+        };
+      });
+      showToast(nowPinned ? "Pinned to top" : "Unpinned conversation");
+    },
+    [updatePrefs, showToast]
+  );
+
+  const handleToggleFavoriteGuild = useCallback(
+    (guildId: string) => {
+      let nowFav = false;
+      updatePrefs((prev) => {
+        const exists = prev.favoriteGuildIds.includes(guildId);
+        nowFav = !exists;
+        return {
+          ...prev,
+          favoriteGuildIds: exists
+            ? prev.favoriteGuildIds.filter((id) => id !== guildId)
+            : [guildId, ...prev.favoriteGuildIds],
+        };
+      });
+      showToast(nowFav ? "Added server to Favorites" : "Removed from Favorites");
+    },
+    [updatePrefs, showToast]
+  );
+
+  const handleToggleFavoriteDm = useCallback(
+    (channelId: string) => {
+      let nowFav = false;
+      updatePrefs((prev) => {
+        const exists = prev.favoriteDmIds.includes(channelId);
+        nowFav = !exists;
+        return {
+          ...prev,
+          favoriteDmIds: exists
+            ? prev.favoriteDmIds.filter((id) => id !== channelId)
+            : [channelId, ...prev.favoriteDmIds],
+        };
+      });
+      showToast(nowFav ? "Added to Favorites" : "Removed from Favorites");
+    },
+    [updatePrefs, showToast]
+  );
+
+  const handleToggleIgnoreUser = useCallback(
+    (userId: string) => {
+      let nowIgnored = false;
+      updatePrefs((prev) => {
+        const exists = prev.ignoredUserIds.includes(userId);
+        nowIgnored = !exists;
+        return {
+          ...prev,
+          ignoredUserIds: exists
+            ? prev.ignoredUserIds.filter((id) => id !== userId)
+            : [...prev.ignoredUserIds, userId],
+        };
+      });
+      showToast(nowIgnored ? "User ignored" : "User unignored");
+    },
+    [updatePrefs, showToast]
+  );
+
+  const handleToggleMuteDm = useCallback(
+    (channelId: string, muted: boolean) => {
+      updatePrefs((prev) => ({
+        ...prev,
+        mutedDmIds: muted
+          ? Array.from(new Set([...prev.mutedDmIds, channelId]))
+          : prev.mutedDmIds.filter((id) => id !== channelId),
+      }));
+      showToast(muted ? "Conversation muted" : "Conversation unmuted");
+      void setDmMuted(channelId, muted).catch(() => {});
+    },
+    [updatePrefs, showToast]
+  );
+
+  const handleToggleShowHidden = useCallback(() => {
+    setShowHiddenChannels((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem(SHOW_HIDDEN_KEY, next ? "1" : "0");
+      } catch {
+        // ignore
+      }
+      showToast(
+        next ? "Showing hidden channels" : "Hiding restricted channels"
+      );
+      return next;
+    });
+  }, [showToast]);
+
+  const handleSaveNote = useCallback(
+    (userId: string, note: string) => {
+      setNotes((prev) => ({ ...prev, [userId]: note }));
+      void setUserNote(userId, note)
+        .then(() => showToast("Note saved."))
+        .catch((err) => setGatewayError(formatError(err)));
+    },
+    [showToast]
+  );
+
+  const handleCloseDm = useCallback(
+    (channelId: string) => {
+      setPrivateChannels((prev) => prev.filter((d) => d.id !== channelId));
+      setTabs((prev) =>
+        prev.map((t) =>
+          t.view.kind === "dm" && t.view.channelId === channelId
+            ? { ...t, view: { kind: "friends" } }
+            : t
+        )
+      );
+      void closeDmChannel(channelId).catch((err) =>
+        setGatewayError(formatError(err))
+      );
+    },
+    []
+  );
+
+  const handleBlockUser = useCallback(
+    (targetUserId: string) => {
+      void blockUser(targetUserId)
+        .then(() => showToast("User blocked."))
+        .catch((err) => setGatewayError(formatError(err)));
+    },
+    [showToast]
+  );
+
+  const handleInviteToGuild = useCallback(
+    (guildId: string) => {
+      const guild = guildsRef.current.find((g) => g.id === guildId);
+      const ch = guild?.channels.find(
+        (c) => (c.kind === 0 || c.kind === 5) && c.can_view !== false
+      );
+      if (!ch) {
+        setGatewayError("No viewable channel available to create an invite.");
+        return;
+      }
+      void createChannelInvite(ch.id)
+        .then((url) => {
+          void navigator.clipboard?.writeText(url);
+          showToast(`Invite copied: ${url}`);
+        })
+        .catch((err) => setGatewayError(formatError(err)));
+    },
+    [showToast]
+  );
+
+  const handleInviteUserToGuild = useCallback(
+    (targetUserId: string, guildId: string) => {
+      const guild = guildsRef.current.find((g) => g.id === guildId);
+      const ch = guild?.channels.find(
+        (c) => (c.kind === 0 || c.kind === 5) && c.can_view !== false
+      );
+      if (!ch) {
+        setGatewayError("Could not create an invite for this server.");
+        return;
+      }
+      void (async () => {
+        try {
+          const url = await createChannelInvite(ch.id);
+          const dm = await openDm(targetUserId);
+          await sendMessage(dm.id, url);
+          showToast(`Sent invite to ${guild?.name ?? "server"}!`);
+        } catch (err) {
+          setGatewayError(formatError(err));
+        }
+      })();
+    },
+    [showToast]
+  );
+
+  const handleUpdateGuildSettings = useCallback(
+    (params: {
+      guildId: string;
+      muted?: boolean;
+      muteSeconds?: number | null;
+      messageNotifications?: number;
+      hideMutedChannels?: boolean;
+    }) => {
+      if (typeof params.muted === "boolean") {
+        setMutedGuildIds((prev) => {
+          const next = new Set(prev);
+          if (params.muted) next.add(params.guildId);
+          else next.delete(params.guildId);
+          return next;
+        });
+      }
+      setGuildSettings((prev) => {
+        const curr = prev[params.guildId] ?? {
+          guild_id: params.guildId,
+          muted: false,
+          message_notifications: 1,
+          hide_muted_channels: false,
+        };
+        return {
+          ...prev,
+          [params.guildId]: {
+            ...curr,
+            muted: params.muted ?? curr.muted,
+            message_notifications:
+              params.messageNotifications ?? curr.message_notifications,
+            hide_muted_channels:
+              params.hideMutedChannels ?? curr.hide_muted_channels,
+          },
+        };
+      });
+      void updateGuildSettings(params)
+        .then(() => {
+          if (typeof params.muted === "boolean") {
+            showToast(params.muted ? "Server muted" : "Server unmuted");
+          } else if (typeof params.messageNotifications === "number") {
+            const labels = ["All Messages", "Only @mentions", "Nothing"];
+            showToast(
+              `Notifications: ${labels[params.messageNotifications] ?? "Updated"}`
+            );
+          } else if (typeof params.hideMutedChannels === "boolean") {
+            showToast(
+              params.hideMutedChannels
+                ? "Hiding muted channels"
+                : "Showing muted channels"
+            );
+          }
+        })
+        .catch((err) => setGatewayError(formatError(err)));
+    },
+    [showToast]
+  );
+
+  const handleEditServerNickname = useCallback(
+    async (guildId: string, nick: string | null) => {
+      await updateGuildNickname(guildId, nick);
+      showToast(nick ? `Server nickname set to "${nick}".` : "Server nickname reset.");
+    },
+    [showToast]
+  );
+
+  const handleLeaveGuild = useCallback(
+    async (guildId: string) => {
+      await leaveGuild(guildId);
+      setGuilds((prev) => prev.filter((g) => g.id !== guildId));
+      setTabs((prev) =>
+        prev.map((t) =>
+          t.view.kind === "guild" && t.view.guildId === guildId
+            ? { ...t, view: { kind: "friends" } }
+            : t
+        )
+      );
+      showToast("Left server.");
+    },
+    [showToast]
+  );
+
+  const handleUpdateFolders = useCallback((folders: GuildFolder[]) => {
+    setGuildFolders(folders);
+    void saveGuildFolders(folders).catch((err) =>
+      setGatewayError(formatError(err))
+    );
+  }, []);
+
+  const handleMarkGuildRead = useCallback(
+    (guildId: string) => {
+      const guild = guildsRef.current.find((g) => g.id === guildId);
+      if (!guild) return;
+      for (const ch of guild.channels) {
+        if (
+          (ch.kind === 0 || ch.kind === 5) &&
+          ch.can_view !== false &&
+          ch.last_message_id
+        ) {
+          markChannelRead(ch.id, ch.last_message_id);
+        }
+      }
+      showToast(`Marked ${guild.name} as read`);
+    },
+    [markChannelRead, showToast]
+  );
+
+  const handleMarkFolderRead = useCallback(
+    (guildIds: string[], folderName: string | null) => {
+      const idSet = new Set(guildIds);
+      for (const guild of guildsRef.current) {
+        if (!idSet.has(guild.id)) continue;
+        for (const ch of guild.channels) {
+          if (
+            (ch.kind === 0 || ch.kind === 5) &&
+            ch.can_view !== false &&
+            ch.last_message_id
+          ) {
+            markChannelRead(ch.id, ch.last_message_id);
+          }
+        }
+      }
+      showToast(
+        folderName
+          ? `Marked folder “${folderName}” as read`
+          : `Marked ${guildIds.length} servers as read`
+      );
+    },
+    [markChannelRead, showToast]
+  );
+
+  const handleMuteFolder = useCallback(
+    (
+      guildIds: string[],
+      muted: boolean,
+      muteSeconds: number | null = null,
+      folderName: string | null = null
+    ) => {
+      if (guildIds.length === 0) return;
+      setMutedGuildIds((prev) => {
+        const next = new Set(prev);
+        for (const gid of guildIds) {
+          if (muted) next.add(gid);
+          else next.delete(gid);
+        }
+        return next;
+      });
+      setGuildSettings((prev) => {
+        const next = { ...prev };
+        for (const gid of guildIds) {
+          const curr = next[gid] ?? {
+            guild_id: gid,
+            muted: false,
+            message_notifications: 1,
+            hide_muted_channels: false,
+          };
+          next[gid] = { ...curr, muted };
+        }
+        return next;
+      });
+
+      const label = folderName
+        ? `“${folderName}” (${guildIds.length} servers)`
+        : `${guildIds.length} servers`;
+      showToast(muted ? `Muted ${label}` : `Unmuted ${label}`);
+
+      void (async () => {
+        for (const gid of guildIds) {
+          try {
+            await updateGuildSettings({
+              guildId: gid,
+              muted,
+              muteSeconds,
+            });
+          } catch {
+            // Keep applying across remaining servers in folder.
+          }
+        }
+      })();
+    },
+    [showToast]
+  );
+
+  const handleAddFriendByUsername = useCallback(
+    (username: string) => {
+      void sendFriendRequest(username)
+        .then(() => showToast(`Friend request sent to ${username}`))
+        .catch((err) => setGatewayError(formatError(err)));
+    },
+    [showToast]
+  );
+
+  const handleRemoveFriendById = useCallback(
+    (targetUserId: string) => {
+      void removeRelationship(targetUserId)
+        .then(() => showToast("Removed friend"))
+        .catch((err) => setGatewayError(formatError(err)));
+    },
+    [showToast]
+  );
+
+  // --- Account Switcher ---
+
+  const handleSwitchAccount = useCallback(
+    async (accountId: string) => {
+      if (switchingAccountId) return;
+      setSwitchingAccountId(accountId);
+      try {
+        const nextUser = await switchAccount(accountId);
+        onAccountSwitched(nextUser);
+      } catch (err) {
+        setGatewayError(formatError(err));
+        setSwitchingAccountId(null);
+      }
+    },
+    [switchingAccountId, onAccountSwitched]
+  );
+
+  const handleAddAccount = useCallback(() => {
+    void startAddAccountLogin().catch((err) =>
+      setGatewayError(formatError(err))
+    );
+  }, []);
+
+  const handleAddAccountToken = useCallback(
+    async (token: string) => {
+      const nextUser = await loginWithToken(token);
+      onAccountSwitched(nextUser);
+    },
+    [onAccountSwitched]
+  );
+
+  const handleRemoveSavedAccount = useCallback((accountId: string) => {
+    void removeSavedAccount(accountId)
+      .then(setSavedAccounts)
+      .catch((err) => setGatewayError(formatError(err)));
+  }, []);
+
+  // --- Profile & User Context Menu ---
+
+  const handleOpenUserProfile = useCallback(
+    (targetUser: UserSummary, guildId: string | null) => {
+      setUserMenu(null);
+      setProfileTarget({ user: targetUser, guildId });
+    },
+    []
+  );
+
+  const handleOpenUserMenu = useCallback(
+    (
+      e: ReactMouseEvent,
+      targetUser: UserSummary,
+      guildId: string | null,
+      canMention: boolean
+    ) => {
+      e.preventDefault();
+      e.stopPropagation();
+      setUserMenu({
+        x: e.clientX,
+        y: e.clientY,
+        user: targetUser,
+        channelId: activeChannelIdRef.current,
+        guildId,
+        canMention,
+      });
+    },
+    []
+  );
+
+  const handleOpenDmContextMenu = useCallback(
+    (e: ReactMouseEvent, dm: DmChannel) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const peer = dm.kind === 1 ? dm.recipients[0] ?? null : null;
+      setUserMenu({
+        x: e.clientX,
+        y: e.clientY,
+        user: peer,
+        dmChannelId: dm.id,
+        dmTitle: formatDmTitle(dm),
+        isGroupDm: dm.kind === 3,
+        channelId: dm.id,
+        guildId: null,
+        canMention: false,
+      });
+    },
+    []
+  );
+
+  const handleMentionFromMenu = useCallback((targetUser: UserSummary) => {
+    const chId = activeChannelIdRef.current;
+    if (!chId) return;
+    setDraftsByChannel((prev) => {
+      const curr = prev[chId] ?? "";
+      const sep = curr.length > 0 && !curr.endsWith(" ") ? " " : "";
+      return { ...prev, [chId]: `${curr}${sep}<@${targetUser.id}> ` };
+    });
+  }, []);
+
+  const handleLogout = useCallback(async () => {
+    if (isLoggingOut) return;
+    setIsLoggingOut(true);
+    try {
+      await stopGateway();
+      await logout();
+      onLogout();
+    } catch (err) {
+      setGatewayError(formatError(err));
+      setIsLoggingOut(false);
+    }
+  }, [isLoggingOut, onLogout]);
+
+  const handleSelectGuildSync = useCallback(
+    (id: string, openInNewTab = false) => {
+      void handleSelectGuild(id, openInNewTab);
+    },
+    [handleSelectGuild]
+  );
+
+  const handleLogoutSync = useCallback(() => {
+    void handleLogout();
+  }, [handleLogout]);
+
+  // --- Quick Switcher Search Results ---
+
+  interface QuickItem {
+    key: string;
+    label: string;
+    sub: string;
+    iconUrl: string | null;
+    glyph: string;
+    action: (openInNewTab: boolean) => void;
+  }
+
+  const quickResults = useMemo<QuickItem[]>(() => {
+    if (!quickOpen) return [];
+    const q = quickQuery.trim().toLowerCase();
+    const out: QuickItem[] = [];
+
+    for (const dm of privateChannels) {
+      const title = formatDmTitle(dm);
+      const customNick =
+        dm.kind === 1 && dm.recipients[0]
+          ? prefs.friendNicknames[dm.recipients[0].id]
+          : undefined;
+      const label = customNick || title;
+      if (!q || label.toLowerCase().includes(q) || title.toLowerCase().includes(q)) {
+        out.push({
+          key: `dm-${dm.id}`,
+          label,
+          sub: dm.kind === 3 ? "Group DM" : "Direct Message",
+          iconUrl: getDmAvatar(dm),
+          glyph: "@",
+          action: (nt) => handleOpenDmChannel(dm, nt),
+        });
+      }
+      if (out.length >= 20) break;
+    }
+
+    for (const g of guilds) {
+      if (!q || g.name.toLowerCase().includes(q)) {
+        out.push({
+          key: `g-${g.id}`,
+          label: g.name,
+          sub: "Server",
+          iconUrl: g.icon_url,
+          glyph: g.name.slice(0, 1).toUpperCase(),
+          action: (nt) => void handleSelectGuild(g.id, nt),
+        });
+      }
+      if (q) {
+        for (const ch of g.channels) {
+          if (
+            (ch.kind === 0 || ch.kind === 5) &&
+            ch.can_view !== false &&
+            ch.name.toLowerCase().includes(q)
+          ) {
+            out.push({
+              key: `ch-${ch.id}`,
+              label: `#${ch.name}`,
+              sub: g.name,
+              iconUrl: g.icon_url,
+              glyph: "#",
+              action: (nt) =>
+                navigateView(
+                  { kind: "guild", guildId: g.id, channelId: ch.id },
+                  nt
+                ),
+            });
+          }
+          if (out.length >= 24) break;
+        }
+      }
+      if (out.length >= 24) break;
+    }
+
+    return out.slice(0, 18);
+  }, [
+    quickOpen,
+    quickQuery,
+    privateChannels,
+    prefs.friendNicknames,
+    guilds,
+    handleOpenDmChannel,
+    handleSelectGuild,
+    navigateView,
+  ]);
+
+  // --- Browser Tab Rendering Helpers ---
+
+  function describeTab(tab: WorkspaceTab): {
+    label: string;
+    iconUrl: string | null;
+    iconKind: "friends" | "requests" | "favorites" | "dm" | "channel";
+    unread: boolean;
+    mentions: number;
+  } {
+    const v = tab.view;
+    if (v.kind === "friends") {
+      return {
+        label: "Friends",
+        iconUrl: null,
+        iconKind: "friends",
+        unread: false,
+        mentions: pendingIncomingCount,
+      };
+    }
+    if (v.kind === "requests") {
+      return {
+        label: "Requests",
+        iconUrl: null,
+        iconKind: "requests",
+        unread: false,
+        mentions: messageRequests.length,
+      };
+    }
+    if (v.kind === "favorites") {
+      return {
+        label: "Favorites",
+        iconUrl: null,
+        iconKind: "favorites",
+        unread: false,
+        mentions: 0,
+      };
+    }
+    if (v.kind === "dm") {
+      const dm = privateChannels.find((d) => d.id === v.channelId);
+      const rs = readStates[v.channelId];
+      const peer = dm?.kind === 1 ? dm.recipients[0] : null;
+      const customNick = peer ? prefs.friendNicknames[peer.id] : undefined;
+      return {
+        label: customNick || (dm ? formatDmTitle(dm) : "DM"),
+        iconUrl: dm ? getDmAvatar(dm) : null,
+        iconKind: "dm",
+        unread:
+          tab.id !== activeTabId &&
+          isSnowflakeNewer(dm?.last_message_id, rs?.last_message_id),
+        mentions: tab.id !== activeTabId ? rs?.mention_count ?? 0 : 0,
+      };
+    }
+    const g = guilds.find((x) => x.id === v.guildId);
+    const ch = v.channelId
+      ? g?.channels.find((c) => c.id === v.channelId)
+      : null;
+    const rs = ch ? readStates[ch.id] : undefined;
+    return {
+      label: ch ? `#${ch.name}` : g?.name ?? "Server",
+      iconUrl: g?.icon_url ?? null,
+      iconKind: "channel",
+      unread:
+        tab.id !== activeTabId &&
+        Boolean(ch) &&
+        isSnowflakeNewer(ch?.last_message_id, rs?.last_message_id),
+      mentions: tab.id !== activeTabId ? rs?.mention_count ?? 0 : 0,
+    };
+  }
+
+  function handleTabDrop(e: DragEvent, targetTabId: string) {
+    e.preventDefault();
+    if (!draggingTabId || draggingTabId === targetTabId) return;
+    setTabs((prev) => {
+      const from = prev.findIndex((t) => t.id === draggingTabId);
+      const to = prev.findIndex((t) => t.id === targetTabId);
+      if (from < 0 || to < 0) return prev;
+      const next = [...prev];
+      const [moved] = next.splice(from, 1);
+      next.splice(to, 0, moved);
+      return next;
+    });
+    setDraggingTabId(null);
+  }
+
+  const activeDm =
+    view.kind === "dm"
+      ? privateChannels.find((dm) => dm.id === view.channelId) ?? null
+      : null;
+
+  const activeGuildChannel =
+    view.kind === "guild" && selectedGuild && view.channelId
+      ? selectedGuild.channels.find((c) => c.id === view.channelId) ?? null
+      : null;
+
+  const isInitialLoading =
+    gatewayState === "connecting" &&
+    guilds.length === 0 &&
+    privateChannels.length === 0;
+
+  const favoritesCount =
+    prefs.favoriteGuildIds.length + prefs.favoriteDmIds.length;
+
+  const activeDmCustomTitle = activeDm
+    ? (activeDm.kind === 1 &&
+        activeDm.recipients[0] &&
+        prefs.friendNicknames[activeDm.recipients[0].id]) ||
+      formatDmTitle(activeDm)
+    : "";
+
+  const userMenuDm = userMenu?.dmChannelId
+    ? privateChannels.find((d) => d.id === userMenu.dmChannelId) ?? null
+    : null;
+  const userMenuDmUnread = userMenuDm
+    ? (readStates[userMenuDm.id]?.mention_count ?? 0) > 0 ||
+      isSnowflakeNewer(
+        userMenuDm.last_message_id,
+        readStates[userMenuDm.id]?.last_message_id
+      )
+    : false;
+
+  return (
+    <div className={animateEntrance ? "app-shell shell-inflate" : "app-shell"}>
+      <ServerRail
+        guilds={guilds}
+        guildFolders={guildFolders}
+        selectedGuildId={selectedGuildId}
+        showingFavorites={view.kind === "favorites"}
+        favoritesCount={favoritesCount}
+        favoriteGuildIds={favoriteGuildIds}
+        pendingCount={pendingIncomingCount + dmMentionCount}
+        loading={isInitialLoading}
+        mutedGuildIds={mutedGuildIds}
+        guildSettings={guildSettings}
+        showAllChannels={showHiddenChannels}
+        unreadByGuild={unreadByGuild}
+        onSelectHome={handleSelectHome}
+        onSelectFavorites={handleSelectFavorites}
+        onSelectGuild={handleSelectGuildSync}
+        onToggleFavoriteGuild={handleToggleFavoriteGuild}
+        onUpdateGuildSettings={handleUpdateGuildSettings}
+        onToggleShowAllChannels={handleToggleShowHidden}
+        onInviteToGuild={handleInviteToGuild}
+        onEditServerNickname={handleEditServerNickname}
+        onLeaveGuild={handleLeaveGuild}
+        onUpdateFolders={handleUpdateFolders}
+        onMarkGuildRead={handleMarkGuildRead}
+        onMarkFolderRead={handleMarkFolderRead}
+        onMuteFolder={handleMuteFolder}
+        onNotify={showToast}
+      />
+
+      <Sidebar
+        currentUser={user}
+        selectedGuild={selectedGuild}
+        showingFavorites={view.kind === "favorites"}
+        showingRequests={view.kind === "requests"}
+        guilds={guilds}
+        favoriteGuildIds={favoriteGuildIds}
+        favoriteDmIds={favoriteDmIds}
+        pinnedDmIds={prefs.pinnedDmIds}
+        friendNicknames={prefs.friendNicknames}
+        channelsLoading={
+          selectedGuildId !== null && loadingGuildId === selectedGuildId
+        }
+        isInitialLoading={isInitialLoading}
+        showHiddenChannels={showHiddenChannels}
+        privateChannels={privateChannels}
+        messageRequestCount={messageRequests.length}
+        presences={presences}
+        readStates={readStates}
+        mutedGuildIds={mutedGuildIds}
+        activeChannelId={activeChannelId}
+        showingFriends={view.kind === "friends"}
+        pendingCount={pendingIncomingCount}
+        gatewayState={gatewayState}
+        isLoggingOut={isLoggingOut}
+        savedAccounts={savedAccounts}
+        switchingAccountId={switchingAccountId}
+        onSelectFriends={handleSelectHome}
+        onSelectRequests={handleSelectRequests}
+        onOpenQuickSwitcher={() => {
+          setQuickQuery("");
+          setQuickIndex(0);
+          setQuickOpen({ openInNewTab: false });
+        }}
+        onSelectChannel={handleSelectChannel}
+        onSelectGuild={handleSelectGuildSync}
+        onToggleShowHidden={handleToggleShowHidden}
+        onToggleFavoriteGuild={handleToggleFavoriteGuild}
+        onToggleFavoriteDm={handleToggleFavoriteDm}
+        onOpenGroupModal={handleOpenGroupModal}
+        onLogout={handleLogoutSync}
+        onSwitchAccount={(id) => void handleSwitchAccount(id)}
+        onAddAccount={handleAddAccount}
+        onAddAccountToken={handleAddAccountToken}
+        onRemoveSavedAccount={handleRemoveSavedAccount}
+        onOpenUserProfile={handleOpenUserProfile}
+        onOpenDmContextMenu={handleOpenDmContextMenu}
+      />
+
+      <div className="content-column">
+        {/* Browser-style Workspace Tab Bar */}
+        <div className="browser-tabbar" role="tablist" aria-label="Open tabs">
+          <div className="browser-tabs-scroll">
+            {tabs.map((tab) => {
+              const meta = describeTab(tab);
+              const isActive = tab.id === activeTabId;
+              return (
+                <div
+                  key={tab.id}
+                  role="tab"
+                  aria-selected={isActive}
+                  tabIndex={0}
+                  draggable
+                  onDragStart={() => setDraggingTabId(tab.id)}
+                  onDragOver={(e) => e.preventDefault()}
+                  onDrop={(e) => handleTabDrop(e, tab.id)}
+                  onDragEnd={() => setDraggingTabId(null)}
+                  className={
+                    isActive
+                      ? "browser-tab browser-tab-active"
+                      : "browser-tab"
+                  }
+                  onClick={() => setActiveTabId(tab.id)}
+                  onAuxClick={(e) => {
+                    if (e.button === 1 && tabs.length > 1) {
+                      e.preventDefault();
+                      closeTab(tab.id);
+                    }
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      setActiveTabId(tab.id);
+                    }
+                  }}
+                  title={meta.label}
+                >
+                  {meta.iconUrl ? (
+                    <img
+                      className="browser-tab-icon"
+                      src={meta.iconUrl}
+                      alt=""
+                    />
+                  ) : (
+                    <span className="browser-tab-glyph" aria-hidden="true">
+                      {meta.iconKind === "friends" ? (
+                        <IconUsers size={13} />
+                      ) : meta.iconKind === "requests" ? (
+                        <IconMail size={13} />
+                      ) : meta.iconKind === "favorites" ? (
+                        <IconStar size={13} filled />
+                      ) : meta.iconKind === "channel" ? (
+                        <IconHash size={13} />
+                      ) : (
+                        "@"
+                      )}
+                    </span>
+                  )}
+                  <span className="browser-tab-title">{meta.label}</span>
+                  {meta.mentions > 0 ? (
+                    <span className="browser-tab-badge">
+                      {meta.mentions > 99 ? "99+" : meta.mentions}
+                    </span>
+                  ) : meta.unread ? (
+                    <span className="browser-tab-dot" aria-hidden="true" />
+                  ) : null}
+                  {tabs.length > 1 && (
+                    <button
+                      type="button"
+                      className="browser-tab-close"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        closeTab(tab.id);
+                      }}
+                      aria-label={`Close ${meta.label} tab`}
+                    >
+                      ×
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+          <button
+            type="button"
+            className="browser-tab-new"
+            onClick={() => {
+              setQuickQuery("");
+              setQuickIndex(0);
+              setQuickOpen({ openInNewTab: true });
+            }}
+            title="New Tab (Ctrl+T)"
+            aria-label="Open new tab"
+          >
+            +
+          </button>
+        </div>
+
+        {gatewayError && (
+          <div className="gateway-banner" role="status">
+            <span>{gatewayError}</span>
+            <button
+              type="button"
+              className="discreet-link"
+              onClick={() => setGatewayError(null)}
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+
+        {view.kind === "friends" ? (
+          <FriendsView
+            relationships={relationships}
+            presences={presences}
+            loading={isInitialLoading}
+            groupModalOpen={groupModalOpen}
+            onCloseGroupModal={() => setGroupModalOpen(false)}
+            onOpenGroupModal={() => setGroupModalOpen(true)}
+            onOpenDmChannel={(dm) => handleOpenDmChannel(dm, false)}
+            onOpenUserProfile={handleOpenUserProfile}
+            onOpenUserMenu={handleOpenUserMenu}
+          />
+        ) : view.kind === "requests" ? (
+          <section className="main-pane" aria-label="Message Requests">
+            <header className="pane-header">
+              <span className="friends-heading">
+                Message Requests ({messageRequests.length})
+              </span>
+            </header>
+            <div className="friends-body">
+              {messageRequests.length === 0 ? (
+                <div className="pane-empty">
+                  <p>No pending message requests right now.</p>
+                </div>
+              ) : (
+                <div className="friends-list">
+                  {messageRequests.map((dm) => {
+                    const peer = dm.recipients[0];
+                    const avatar = getDmAvatar(dm);
+                    return (
+                      <div className="friend-row" key={dm.id}>
+                        <button
+                          type="button"
+                          className="friend-info friend-info-btn"
+                          onClick={() =>
+                            peer && handleOpenUserProfile(peer, null)
+                          }
+                        >
+                          {avatar ? (
+                            <img
+                              className="friend-avatar"
+                              src={avatar}
+                              alt=""
+                            />
+                          ) : (
+                            <span className="dm-avatar-fallback">?</span>
+                          )}
+                          <div className="friend-identity">
+                            <span className="friend-name">
+                              {formatDmTitle(dm)}
+                            </span>
+                            <span className="friend-status">
+                              Message Request
+                            </span>
+                          </div>
+                        </button>
+                        <div className="friend-actions">
+                          <button
+                            type="button"
+                            className="btn-cta btn-cta-xs"
+                            onClick={() => handleOpenDmChannel(dm, false)}
+                          >
+                            Open
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-ghost btn-ghost-sm"
+                            onClick={() => handleCloseDm(dm.id)}
+                          >
+                            Ignore
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </section>
+        ) : view.kind === "favorites" ? (
+          <section className="main-pane" aria-label="Favorites">
+            <header className="pane-header">
+              <span className="friends-heading sidebar-heading-with-icon">
+                <IconStar size={15} filled />
+                <span>Favorites ({favoritesCount})</span>
+              </span>
+            </header>
+            <div className="friends-body">
+              {favoritesCount === 0 ? (
+                <div className="pane-empty">
+                  <p>
+                    No favorites yet. Right-click any server, group DM, or DM
+                    and choose <strong>Add to Favorites</strong>.
+                  </p>
+                </div>
+              ) : (
+                <div className="fav-hub-grid">
+                  {guilds
+                    .filter((g) => favoriteGuildIds.has(g.id))
+                    .map((g) => (
+                      <div className="fav-hub-card" key={`fg-${g.id}`}>
+                        <button
+                          type="button"
+                          className="fav-hub-main"
+                          onClick={(e) =>
+                            void handleSelectGuild(g.id, e.ctrlKey || e.metaKey)
+                          }
+                        >
+                          {g.icon_url ? (
+                            <img
+                              className="fav-hub-avatar"
+                              src={g.icon_url}
+                              alt=""
+                            />
+                          ) : (
+                            <span className="fav-hub-fallback">
+                              {g.name.slice(0, 2).toUpperCase()}
+                            </span>
+                          )}
+                          <span className="fav-hub-meta">
+                            <span className="fav-hub-title">{g.name}</span>
+                            <span className="fav-hub-type">Server</span>
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          className="icon-btn fav-star-icon-btn"
+                          onClick={() => handleToggleFavoriteGuild(g.id)}
+                          title="Remove from Favorites"
+                        >
+                          <IconStar size={14} filled />
+                        </button>
+                      </div>
+                    ))}
+
+                  {privateChannels
+                    .filter((dm) => favoriteDmIds.has(dm.id))
+                    .map((dm) => {
+                      const avatar = getDmAvatar(dm);
+                      const title = formatDmTitle(dm);
+                      return (
+                        <div className="fav-hub-card" key={`fd-${dm.id}`}>
+                          <button
+                            type="button"
+                            className="fav-hub-main"
+                            onClick={(e) =>
+                              handleOpenDmChannel(dm, e.ctrlKey || e.metaKey)
+                            }
+                          >
+                            {avatar ? (
+                              <img
+                                className="fav-hub-avatar fav-hub-avatar-round"
+                                src={avatar}
+                                alt=""
+                              />
+                            ) : (
+                              <span className="fav-hub-fallback fav-hub-avatar-round">
+                                {title.slice(0, 2).toUpperCase()}
+                              </span>
+                            )}
+                            <span className="fav-hub-meta">
+                              <span className="fav-hub-title">{title}</span>
+                              <span className="fav-hub-type">
+                                {dm.kind === 3 ? "Group DM" : "Direct Message"}
+                              </span>
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            className="icon-btn fav-star-icon-btn"
+                            onClick={() => handleToggleFavoriteDm(dm.id)}
+                            title="Remove from Favorites"
+                          >
+                            <IconStar size={14} filled />
+                          </button>
+                        </div>
+                      );
+                    })}
+                </div>
+              )}
+            </div>
+          </section>
+        ) : activeDm ? (
+          <ChatView
+            channelId={activeDm.id}
+            guildId={null}
+            title={activeDmCustomTitle}
+            subtitle={
+              activeDm.kind === 3
+                ? `${activeDm.recipients.length + 1} members`
+                : null
+            }
+            avatarUrl={getDmAvatar(activeDm)}
+            dmPeer={activeDm.kind === 1 ? activeDm.recipients[0] ?? null : null}
+            isGroupDm={activeDm.kind === 3}
+            isChannelHash={false}
+            isLocked={false}
+            gatewayConnected={gatewayState === "connected"}
+            ignoredUserIds={ignoredUserIds}
+            typingNames={activeTypingNames}
+            currentUser={user}
+            messages={messagesByChannel[activeDm.id] ?? []}
+            hasCachedChannel={activeDm.id in messagesByChannel}
+            draft={draftsByChannel[activeDm.id] ?? ""}
+            customEmojis={customEmojis}
+            guildStickers={guildStickers}
+            knownUsers={knownUsers}
+            guildRoles={[]}
+            guildChannels={[]}
+            favoriteGifs={favoriteGifs}
+            favGifsLoading={favGifsLoading}
+            favGifsError={favGifsError}
+            onRefreshFavoriteGifs={() => loadFavoriteGifs(true)}
+            onToggleFavoriteGif={handleToggleFavoriteGif}
+            onDraftChange={setChannelDraft}
+            onSetMessages={setChannelMessages}
+            onPrependMessages={prependChannelMessages}
+            onUpsertMessage={(m) => upsertMessage(m, false)}
+            onReplaceOptimistic={replaceOptimisticMessage}
+            onRemoveMessage={removeMessage}
+            onOpenUserProfile={handleOpenUserProfile}
+            onOpenUserMenu={handleOpenUserMenu}
+            onNotify={showToast}
+          />
+        ) : activeGuildChannel ? (
+          <ChatView
+            channelId={activeGuildChannel.id}
+            guildId={selectedGuild?.id ?? null}
+            title={activeGuildChannel.name}
+            subtitle={activeGuildChannel.topic}
+            isChannelHash={true}
+            isLocked={activeGuildChannel.can_view === false}
+            gatewayConnected={gatewayState === "connected"}
+            ignoredUserIds={ignoredUserIds}
+            typingNames={activeTypingNames}
+            currentUser={user}
+            messages={messagesByChannel[activeGuildChannel.id] ?? []}
+            hasCachedChannel={activeGuildChannel.id in messagesByChannel}
+            draft={draftsByChannel[activeGuildChannel.id] ?? ""}
+            customEmojis={customEmojis}
+            guildStickers={guildStickers}
+            knownUsers={knownUsers}
+            guildRoles={selectedGuild?.roles ?? []}
+            guildChannels={selectedGuild?.channels ?? []}
+            favoriteGifs={favoriteGifs}
+            favGifsLoading={favGifsLoading}
+            favGifsError={favGifsError}
+            onRefreshFavoriteGifs={() => loadFavoriteGifs(true)}
+            onToggleFavoriteGif={handleToggleFavoriteGif}
+            onDraftChange={setChannelDraft}
+            onSetMessages={setChannelMessages}
+            onPrependMessages={prependChannelMessages}
+            onUpsertMessage={(m) => upsertMessage(m, false)}
+            onReplaceOptimistic={replaceOptimisticMessage}
+            onRemoveMessage={removeMessage}
+            onOpenUserProfile={handleOpenUserProfile}
+            onOpenUserMenu={handleOpenUserMenu}
+            onNotify={showToast}
+          />
+        ) : (
+          <section className="main-pane">
+            <div className="pane-empty">
+              {gatewayState === "connecting" ? (
+                <>
+                  <span className="spinner spinner-lg" aria-hidden="true" />
+                  <p>Connecting to Discord…</p>
+                </>
+              ) : (
+                <p>Select a channel or conversation to start chatting.</p>
+              )}
+            </div>
+          </section>
+        )}
+      </div>
+
+      {/* Quick Switcher ("Find or start a conversation" / Ctrl+K / Ctrl+T) */}
+      {quickOpen && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Quick Switcher"
+          onClick={() => setQuickOpen(null)}
+        >
+          <div
+            className="modal-sheet quick-switcher-sheet"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <input
+              type="search"
+              className="text-input quick-switcher-input"
+              value={quickQuery}
+              onChange={(e) => {
+                setQuickQuery(e.target.value);
+                setQuickIndex(0);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") {
+                  setQuickOpen(null);
+                } else if (e.key === "ArrowDown" && quickResults.length > 0) {
+                  e.preventDefault();
+                  setQuickIndex((i) => (i + 1) % quickResults.length);
+                } else if (e.key === "ArrowUp" && quickResults.length > 0) {
+                  e.preventDefault();
+                  setQuickIndex(
+                    (i) => (i - 1 + quickResults.length) % quickResults.length
+                  );
+                } else if (e.key === "Enter" && quickResults[quickIndex]) {
+                  e.preventDefault();
+                  const openNew =
+                    quickOpen.openInNewTab || e.ctrlKey || e.shiftKey;
+                  quickResults[quickIndex].action(openNew);
+                  setQuickOpen(null);
+                }
+              }}
+              placeholder={
+                quickOpen.openInNewTab
+                  ? "Open in a new tab: type a DM, server, or channel…"
+                  : "Where would you like to go? (Shift+Enter for new tab)"
+              }
+              autoFocus
+            />
+
+            <div className="quick-switcher-list">
+              {quickResults.length === 0 ? (
+                <div className="sidebar-empty">No matches found</div>
+              ) : (
+                quickResults.map((item, idx) => (
+                  <button
+                    key={item.key}
+                    type="button"
+                    className={
+                      idx === quickIndex
+                        ? "quick-row quick-row-active"
+                        : "quick-row"
+                    }
+                    onMouseEnter={() => setQuickIndex(idx)}
+                    onClick={(e) => {
+                      item.action(
+                        quickOpen.openInNewTab || e.ctrlKey || e.metaKey
+                      );
+                      setQuickOpen(null);
+                    }}
+                  >
+                    {item.iconUrl ? (
+                      <img className="dm-avatar" src={item.iconUrl} alt="" />
+                    ) : (
+                      <span className="dm-avatar-fallback">{item.glyph}</span>
+                    )}
+                    <span className="quick-row-label">{item.label}</span>
+                    <span className="quick-row-sub">{item.sub}</span>
+                  </button>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* User Note Modal */}
+      {noteModal && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Add Note"
+          onClick={() => !noteModal.busy && setNoteModal(null)}
+        >
+          <form
+            className="modal-sheet modal-sheet-sm"
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={(e: FormEvent) => {
+              e.preventDefault();
+              handleSaveNote(noteModal.user.id, noteModal.draft);
+              setNoteModal(null);
+            }}
+          >
+            <header className="modal-header">
+              <div>
+                <h2 className="panel-title">
+                  Note for {displayNameOf(noteModal.user)}
+                </h2>
+                <p className="panel-desc">Only visible to you.</p>
+              </div>
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={() => setNoteModal(null)}
+              >
+                ×
+              </button>
+            </header>
+            <textarea
+              className="text-input profile-note-input"
+              rows={3}
+              value={noteModal.draft}
+              onChange={(e) =>
+                setNoteModal((p) => (p ? { ...p, draft: e.target.value } : null))
+              }
+              placeholder="Write a private note…"
+              autoFocus
+            />
+            <footer className="modal-footer">
+              <button
+                type="button"
+                className="btn-subtle"
+                onClick={() => setNoteModal(null)}
+              >
+                Cancel
+              </button>
+              <button type="submit" className="btn-cta btn-cta-sm">
+                Save Note
+              </button>
+            </footer>
+          </form>
+        </div>
+      )}
+
+      {/* Friend Nickname Modal */}
+      {friendNickModal && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Friend Nickname"
+          onClick={() => setFriendNickModal(null)}
+        >
+          <form
+            className="modal-sheet modal-sheet-sm"
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={(e: FormEvent) => {
+              e.preventDefault();
+              const trimmed = friendNickModal.draft.trim();
+              updatePrefs((prev) => {
+                const nextNicks = { ...prev.friendNicknames };
+                if (trimmed) nextNicks[friendNickModal.user.id] = trimmed;
+                else delete nextNicks[friendNickModal.user.id];
+                return { ...prev, friendNicknames: nextNicks };
+              });
+              showToast(
+                trimmed ? `Nickname set to "${trimmed}".` : "Nickname cleared."
+              );
+              setFriendNickModal(null);
+            }}
+          >
+            <header className="modal-header">
+              <div>
+                <h2 className="panel-title">Friend Nickname</h2>
+                <p className="panel-desc">
+                  Local nickname for {displayNameOf(friendNickModal.user)}
+                </p>
+              </div>
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={() => setFriendNickModal(null)}
+              >
+                ×
+              </button>
+            </header>
+            <input
+              type="text"
+              className="text-input"
+              value={friendNickModal.draft}
+              onChange={(e) =>
+                setFriendNickModal((p) =>
+                  p ? { ...p, draft: e.target.value } : null
+                )
+              }
+              placeholder="Leave empty to reset…"
+              autoFocus
+            />
+            <footer className="modal-footer">
+              <button
+                type="button"
+                className="btn-subtle"
+                onClick={() => setFriendNickModal(null)}
+              >
+                Cancel
+              </button>
+              <button type="submit" className="btn-cta btn-cta-sm">
+                Save
+              </button>
+            </footer>
+          </form>
+        </div>
+      )}
+
+      {profileTarget && (
+        <UserProfileModal
+          user={profileTarget.user}
+          guildId={profileTarget.guildId}
+          currentUserId={user.id}
+          presence={presences[profileTarget.user.id]}
+          activities={activities[profileTarget.user.id]}
+          guilds={guilds}
+          relationship={
+            relationships.find((r) => r.user.id === profileTarget.user.id) ??
+            null
+          }
+          note={notes[profileTarget.user.id] ?? ""}
+          friendNickname={prefs.friendNicknames[profileTarget.user.id]}
+          onSaveNote={handleSaveNote}
+          onClose={() => setProfileTarget(null)}
+          onMessageUser={(uid) => void handleMessageUserById(uid)}
+          onAddFriend={handleAddFriendByUsername}
+          onRemoveFriend={handleRemoveFriendById}
+          onSelectGuild={(gid) => handleSelectGuildSync(gid, false)}
+        />
+      )}
+
+      {userMenu && (
+        <UserContextMenu
+          menu={userMenu}
+          currentUserId={user.id}
+          guilds={guilds}
+          relationship={
+            userMenu.user
+              ? relationships.find((r) => r.user.id === userMenu.user!.id) ??
+                null
+              : null
+          }
+          isPinnedDm={
+            userMenu.dmChannelId
+              ? prefs.pinnedDmIds.includes(userMenu.dmChannelId)
+              : false
+          }
+          isFavoriteDm={
+            userMenu.dmChannelId
+              ? favoriteDmIds.has(userMenu.dmChannelId)
+              : false
+          }
+          isUnreadDm={userMenuDmUnread}
+          isMutedDm={
+            userMenu.dmChannelId ? mutedDmIds.has(userMenu.dmChannelId) : false
+          }
+          isIgnoredUser={
+            userMenu.user ? ignoredUserIds.has(userMenu.user.id) : false
+          }
+          onClose={() => setUserMenu(null)}
+          onMarkDmRead={(chId) => {
+            const dm = privateChannels.find((d) => d.id === chId);
+            markChannelRead(chId, dm?.last_message_id);
+            showToast("Marked as read");
+          }}
+          onTogglePinDm={handleTogglePinDm}
+          onOpenDmInNewTab={(chId) => handleSelectChannel(chId, true)}
+          onViewProfile={handleOpenUserProfile}
+          onMessageUser={(uid) => void handleMessageUserById(uid)}
+          onStartCallNotice={(name) =>
+            showToast(`Voice/video calls with ${name} are coming in v0.4.`)
+          }
+          onEditNote={(u) =>
+            setNoteModal({ user: u, draft: notes[u.id] ?? "", busy: false })
+          }
+          onEditFriendNickname={(u) =>
+            setFriendNickModal({
+              user: u,
+              draft: prefs.friendNicknames[u.id] ?? "",
+            })
+          }
+          onCloseDm={handleCloseDm}
+          onInviteUserToGuild={handleInviteUserToGuild}
+          onMentionUser={handleMentionFromMenu}
+          onAddFriend={handleAddFriendByUsername}
+          onRemoveFriend={handleRemoveFriendById}
+          onToggleIgnoreUser={handleToggleIgnoreUser}
+          onBlockUser={handleBlockUser}
+          onToggleMuteDm={handleToggleMuteDm}
+          onToggleFavoriteDm={handleToggleFavoriteDm}
+          onNotify={showToast}
+        />
+      )}
+
+      {actionToast && (
+        <div
+          key={actionToast.id}
+          className="floating-toast"
+          role="status"
+          aria-live="polite"
+        >
+          <span className="floating-toast-dot" aria-hidden="true" />
+          <span>{actionToast.text}</span>
+        </div>
+      )}
+    </div>
+  );
+}
