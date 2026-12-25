@@ -21,6 +21,7 @@ const COMPOSER_LABELS: Record<ComposerActionKey, string> = {
   gif: "GIF Picker",
   sticker: "Sticker Picker",
   emoji: "Emoji Picker",
+  voice: "Voice Message Mic",
   silent: "Silent Typing",
   format: "Format Mode (Aa)",
   send: "Send Button",
@@ -294,6 +295,11 @@ export function LayoutCustomizer({
             label="Emoji Picker Button"
             checked={declutter.showEmojiButton}
             onChange={(v) => setDeclutter("showEmojiButton", v)}
+          />
+          <ToggleRow
+            label="Voice Message Mic Button"
+            checked={declutter.showVoiceButton}
+            onChange={(v) => setDeclutter("showVoiceButton", v)}
           />
           <ToggleRow
             label="Silent Typing Toggle"

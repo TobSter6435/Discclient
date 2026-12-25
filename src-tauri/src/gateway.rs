@@ -1114,10 +1114,16 @@ async fn run_gateway_loop(
                                         let uid_owned = uid.to_string();
                                         let snap_clone = snap.clone();
                                         std::thread::spawn(move || {
+                                            use tauri::Manager;
                                             let _ = crate::storage::save_ready_cache(
                                                 &app_clone,
                                                 &uid_owned,
                                                 &snap_clone,
+                                            );
+                                            let st = app_clone.state::<crate::AppState>();
+                                            let _ = st.cache.upsert_snapshot_metadata(
+                                                &snap_clone.guilds,
+                                                &snap_clone.private_channels,
                                             );
                                         });
                                     }
@@ -1171,6 +1177,13 @@ async fn run_gateway_loop(
                                 }
                                 "MESSAGE_CREATE" => {
                                     if let Some(message) = discord::parse_message(d) {
+                                        {
+                                            use tauri::Manager;
+                                            let st = app.state::<crate::AppState>();
+                                            let _ = st
+                                                .cache
+                                                .upsert_messages(std::slice::from_ref(&message));
+                                        }
                                         emit_event(
                                             &app,
                                             gen,

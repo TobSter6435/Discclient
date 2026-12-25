@@ -1,12 +1,20 @@
 mod auth;
+mod cache;
+mod cli;
 mod discord;
 mod gateway;
 mod settings;
 mod storage;
 
+pub use cli::maybe_run_cli;
+
 use auth::{AuthError, DiscordUser};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
+use cache::{
+    BookmarkEntry, CacheDb, CacheStats, ChannelMessageLogs, LocalSearchHit, OpenGraphMeta,
+    PendingAction,
+};
 use discord::{
     AccountDetails, ApplicationCommand, AuthSessionInfo, ChannelSummary, DmChannel, GifResult,
     GuildFolder, Message, SlashCommandOptionInput, StickerPack, UploadFile, UserConnection,
@@ -41,6 +49,7 @@ pub struct SessionData {
 pub struct AppState {
     pub session: Arc<RwLock<Option<SessionData>>>,
     pub http: reqwest::Client,
+    pub cache: Arc<CacheDb>,
     pub message_cache: Arc<RwLock<HashMap<String, Vec<Message>>>>,
     pub prefetch_in_flight: Arc<Mutex<HashSet<String>>>,
     pub profile_cache: Arc<RwLock<HashMap<String, (Instant, UserProfile)>>>,
@@ -54,10 +63,11 @@ pub struct AppState {
 }
 
 impl AppState {
-    fn new() -> Self {
+    fn new(cache: Arc<CacheDb>) -> Self {
         Self {
             session: Arc::new(RwLock::new(None)),
             http: auth::build_shared_http_client(),
+            cache,
             message_cache: Arc::new(RwLock::new(HashMap::new())),
             prefetch_in_flight: Arc::new(Mutex::new(HashSet::new())),
             profile_cache: Arc::new(RwLock::new(HashMap::new())),
@@ -81,7 +91,7 @@ impl AppState {
         self.session.read().ok().and_then(|g| g.clone())
     }
 
-    fn get_token(&self) -> Option<String> {
+    pub fn get_token(&self) -> Option<String> {
         self.session
             .read()
             .ok()
@@ -505,10 +515,18 @@ async fn prefetch_channel_messages(
     state: State<'_, AppState>,
     channel_id: String,
 ) -> Result<(), String> {
-    // Already cached in memory — zero HTTP round-trip needed.
+    // Already cached in memory — zero round-trip needed.
     if let Ok(cache) = state.message_cache.read() {
         if cache.contains_key(&channel_id) {
             return Ok(());
+        }
+    }
+    // Warm in-memory cache immediately from SQLite (<1ms) so clicking renders at 0ms.
+    if let Ok(disk_msgs) = state.cache.get_channel_messages(&channel_id, 50, false) {
+        if !disk_msgs.is_empty() {
+            if let Ok(mut cache) = state.message_cache.write() {
+                cache.insert(channel_id.clone(), disk_msgs);
+            }
         }
     }
     // Dedupe concurrent hover prefetches.
@@ -536,6 +554,7 @@ async fn prefetch_channel_messages(
         inflight.remove(&channel_id);
     }
     if let Ok(messages) = result {
+        let _ = state.cache.upsert_messages(&messages);
         if let Ok(mut cache) = state.message_cache.write() {
             cache.insert(channel_id, messages);
         }
@@ -755,7 +774,9 @@ async fn get_guild_channels(
     guild_id: String,
 ) -> Result<Vec<ChannelSummary>, String> {
     let token = require_token(&state)?;
-    discord::fetch_guild_channels(&state.http, &token, &guild_id).await
+    let channels = discord::fetch_guild_channels(&state.http, &token, &guild_id).await?;
+    let _ = state.cache.upsert_guild_channels(&guild_id, &channels);
+    Ok(channels)
 }
 
 #[tauri::command]
@@ -768,6 +789,7 @@ async fn get_messages(
     let messages =
         discord::fetch_messages(&state.http, &token, &channel_id, before.as_deref()).await?;
 
+    let _ = state.cache.upsert_messages(&messages);
     if before.is_none() {
         if let Ok(mut cache) = state.message_cache.write() {
             cache.insert(channel_id, messages.clone());
@@ -777,12 +799,28 @@ async fn get_messages(
 }
 
 #[tauri::command]
-fn get_cached_messages(state: State<'_, AppState>, channel_id: String) -> Option<Vec<Message>> {
-    state
-        .message_cache
-        .read()
-        .ok()
-        .and_then(|c| c.get(&channel_id).cloned())
+fn get_cached_messages(
+    state: State<'_, AppState>,
+    channel_id: String,
+    include_deleted: Option<bool>,
+) -> Option<Vec<Message>> {
+    if let Ok(guard) = state.message_cache.read() {
+        if let Some(mem) = guard.get(&channel_id) {
+            if !mem.is_empty() {
+                return Some(mem.clone());
+            }
+        }
+    }
+    let inc_del = include_deleted.unwrap_or(false);
+    if let Ok(disk) = state.cache.get_channel_messages(&channel_id, 50, inc_del) {
+        if !disk.is_empty() {
+            if let Ok(mut guard) = state.message_cache.write() {
+                guard.insert(channel_id, disk.clone());
+            }
+            return Some(disk);
+        }
+    }
+    None
 }
 
 #[tauri::command]
@@ -802,6 +840,7 @@ async fn send_message(
     )
     .await?;
 
+    let _ = state.cache.upsert_messages(std::slice::from_ref(&msg));
     if let Ok(mut cache) = state.message_cache.write() {
         if let Some(list) = cache.get_mut(&channel_id) {
             if !list.iter().any(|m| m.id == msg.id) {
@@ -831,6 +870,7 @@ async fn send_message_with_files(
     )
     .await?;
 
+    let _ = state.cache.upsert_messages(std::slice::from_ref(&msg));
     if let Ok(mut cache) = state.message_cache.write() {
         if let Some(list) = cache.get_mut(&channel_id) {
             if !list.iter().any(|m| m.id == msg.id) {
@@ -852,6 +892,7 @@ async fn edit_message(
     let msg =
         discord::edit_message(&state.http, &token, &channel_id, &message_id, &content).await?;
 
+    let _ = state.cache.upsert_messages(std::slice::from_ref(&msg));
     if let Ok(mut cache) = state.message_cache.write() {
         if let Some(list) = cache.get_mut(&channel_id) {
             if let Some(existing) = list.iter_mut().find(|m| m.id == msg.id) {
@@ -1191,6 +1232,7 @@ fn save_client_settings(app: AppHandle, settings: Value) -> Result<(), String> {
 #[tauri::command]
 fn clear_local_caches(state: State<'_, AppState>) {
     state.clear_caches();
+    let _ = state.cache.clear_cached_content();
 }
 
 #[tauri::command]
@@ -1337,12 +1379,299 @@ async fn update_privacy_settings(
     .await
 }
 
+// --- v0.3.0: SQLite Cache, FTS5 Search, Offline Queue, Persistent Logger, Bookmarks, OpenGraph & Voice Messages ---
+
+#[tauri::command]
+fn search_local_messages(
+    state: State<'_, AppState>,
+    query: String,
+    channel_id: Option<String>,
+    limit: Option<usize>,
+) -> Result<Vec<LocalSearchHit>, String> {
+    state
+        .cache
+        .search_messages_fts(&query, channel_id.as_deref(), limit.unwrap_or(40))
+}
+
+#[tauri::command]
+fn get_cache_stats(state: State<'_, AppState>) -> Result<CacheStats, String> {
+    state.cache.get_stats()
+}
+
+#[tauri::command]
+fn record_message_edit_log(
+    state: State<'_, AppState>,
+    message_id: String,
+    channel_id: String,
+    previous_content: String,
+    new_content: Option<String>,
+    edited_timestamp: Option<String>,
+) -> Result<(), String> {
+    state.cache.record_message_edit(
+        &message_id,
+        &channel_id,
+        &previous_content,
+        new_content.as_deref(),
+        edited_timestamp.as_deref(),
+    )
+}
+
+#[tauri::command]
+fn record_message_delete_log(
+    state: State<'_, AppState>,
+    message_id: String,
+    keep_for_logger: bool,
+) -> Result<(), String> {
+    state
+        .cache
+        .mark_message_deleted(&message_id, keep_for_logger)
+}
+
+#[tauri::command]
+fn get_channel_message_logs(
+    state: State<'_, AppState>,
+    channel_id: String,
+) -> Result<ChannelMessageLogs, String> {
+    state.cache.get_channel_message_logs(&channel_id)
+}
+
+#[tauri::command]
+fn clear_message_logs(state: State<'_, AppState>) -> Result<(), String> {
+    state.cache.clear_message_logs()
+}
+
+#[tauri::command]
+fn enqueue_offline_action(
+    state: State<'_, AppState>,
+    action_type: String,
+    channel_id: String,
+    payload_json: String,
+    temp_id: Option<String>,
+) -> Result<PendingAction, String> {
+    state.cache.enqueue_action(
+        &action_type,
+        &channel_id,
+        &payload_json,
+        temp_id.as_deref(),
+    )
+}
+
+#[tauri::command]
+fn list_offline_actions(state: State<'_, AppState>) -> Result<Vec<PendingAction>, String> {
+    state.cache.list_pending_actions()
+}
+
+#[tauri::command]
+fn remove_offline_action(state: State<'_, AppState>, action_id: i64) -> Result<(), String> {
+    state.cache.remove_pending_action(action_id)
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+struct FlushedActionResult {
+    action_id: i64,
+    action_type: String,
+    channel_id: String,
+    temp_id: Option<String>,
+    ok: bool,
+    message: Option<Message>,
+    error: Option<String>,
+}
+
+#[tauri::command]
+async fn flush_offline_actions(
+    state: State<'_, AppState>,
+    action_id: Option<i64>,
+) -> Result<Vec<FlushedActionResult>, String> {
+    let token = require_token(&state)?;
+    let all = state.cache.list_pending_actions()?;
+    let queue: Vec<PendingAction> = match action_id {
+        Some(id) => all.into_iter().filter(|a| a.id == id).collect(),
+        None => all,
+    };
+
+    let mut results = Vec::new();
+    for action in queue {
+        let payload: Value =
+            serde_json::from_str(&action.payload_json).unwrap_or(Value::Null);
+        let outcome: Result<Option<Message>, String> = match action.action_type.as_str() {
+            "send_message" => {
+                let content = payload
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let reply = payload
+                    .get("replyToMessageId")
+                    .and_then(|v| v.as_str());
+                discord::send_message(&state.http, &token, &action.channel_id, content, reply)
+                    .await
+                    .map(|m| {
+                        let _ = state.cache.upsert_messages(std::slice::from_ref(&m));
+                        Some(m)
+                    })
+            }
+            "edit_message" => {
+                let msg_id = payload
+                    .get("messageId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let content = payload
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                discord::edit_message(&state.http, &token, &action.channel_id, msg_id, content)
+                    .await
+                    .map(|m| {
+                        let _ = state.cache.upsert_messages(std::slice::from_ref(&m));
+                        Some(m)
+                    })
+            }
+            "delete_message" => {
+                let msg_id = payload
+                    .get("messageId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                discord::delete_message(&state.http, &token, &action.channel_id, msg_id)
+                    .await
+                    .map(|()| None)
+            }
+            "toggle_reaction" => {
+                let msg_id = payload
+                    .get("messageId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let emoji_name = payload
+                    .get("emojiName")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let emoji_id = payload.get("emojiId").and_then(|v| v.as_str());
+                let add = payload.get("add").and_then(|v| v.as_bool()).unwrap_or(true);
+                discord::toggle_reaction(
+                    &state.http,
+                    &token,
+                    &action.channel_id,
+                    msg_id,
+                    emoji_name,
+                    emoji_id,
+                    add,
+                )
+                .await
+                .map(|()| None)
+            }
+            other => Err(format!("Unsupported offline action: {other}")),
+        };
+
+        match outcome {
+            Ok(msg) => {
+                let _ = state.cache.remove_pending_action(action.id);
+                results.push(FlushedActionResult {
+                    action_id: action.id,
+                    action_type: action.action_type,
+                    channel_id: action.channel_id,
+                    temp_id: action.temp_id,
+                    ok: true,
+                    message: msg,
+                    error: None,
+                });
+            }
+            Err(err) => {
+                let _ = state.cache.mark_pending_action_failed(action.id, &err);
+                results.push(FlushedActionResult {
+                    action_id: action.id,
+                    action_type: action.action_type,
+                    channel_id: action.channel_id,
+                    temp_id: action.temp_id,
+                    ok: false,
+                    message: None,
+                    error: Some(err),
+                });
+            }
+        }
+    }
+
+    Ok(results)
+}
+
+#[tauri::command]
+fn upsert_bookmark(
+    state: State<'_, AppState>,
+    entry: BookmarkEntry,
+) -> Result<BookmarkEntry, String> {
+    state.cache.upsert_bookmark(&entry)
+}
+
+#[tauri::command]
+fn remove_bookmark(state: State<'_, AppState>, message_id: String) -> Result<(), String> {
+    state.cache.remove_bookmark(&message_id)
+}
+
+#[tauri::command]
+fn list_bookmarks(
+    state: State<'_, AppState>,
+    query: Option<String>,
+) -> Result<Vec<BookmarkEntry>, String> {
+    state.cache.list_bookmarks(query.as_deref())
+}
+
+#[tauri::command]
+async fn fetch_opengraph_preview(
+    state: State<'_, AppState>,
+    url: String,
+) -> Result<OpenGraphMeta, String> {
+    if let Ok(Some(cached)) = state.cache.get_opengraph(&url) {
+        return Ok(cached);
+    }
+    let meta = discord::fetch_opengraph_metadata(&state.http, &url).await?;
+    let _ = state.cache.put_opengraph(&meta);
+    Ok(meta)
+}
+
+#[tauri::command]
+async fn send_voice_message(
+    state: State<'_, AppState>,
+    channel_id: String,
+    audio_base64: String,
+    duration_secs: f64,
+    waveform: Vec<u8>,
+    reply_to_message_id: Option<String>,
+) -> Result<Message, String> {
+    let token = require_token(&state)?;
+    let msg = discord::send_voice_message(
+        &state.http,
+        &token,
+        &channel_id,
+        &audio_base64,
+        duration_secs,
+        &waveform,
+        reply_to_message_id.as_deref(),
+    )
+    .await?;
+
+    let _ = state.cache.upsert_messages(std::slice::from_ref(&msg));
+    if let Ok(mut cache) = state.message_cache.write() {
+        if let Some(list) = cache.get_mut(&channel_id) {
+            if !list.iter().any(|m| m.id == msg.id) {
+                list.push(msg.clone());
+            }
+        }
+    }
+    Ok(msg)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
-        .manage(AppState::new())
         .manage(GatewayManager::default())
         .setup(|app| {
+            let cache_path = app
+                .path()
+                .resolve("cache.db", BaseDirectory::AppData)
+                .expect("failed to resolve cache.db path");
+            let cache_db = Arc::new(
+                CacheDb::open(cache_path).expect("failed to initialize SQLite cache.db"),
+            );
+            app.manage(AppState::new(cache_db));
+            cli::spawn_ipc_server(app.handle().clone());
+
             let main_config = app
                 .config()
                 .app
@@ -1518,6 +1847,21 @@ pub fn run() {
             revoke_auth_session,
             get_user_connections,
             update_privacy_settings,
+            search_local_messages,
+            get_cache_stats,
+            record_message_edit_log,
+            record_message_delete_log,
+            get_channel_message_logs,
+            clear_message_logs,
+            enqueue_offline_action,
+            list_offline_actions,
+            remove_offline_action,
+            flush_offline_actions,
+            upsert_bookmark,
+            remove_bookmark,
+            list_bookmarks,
+            fetch_opengraph_preview,
+            send_voice_message,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Discclient");

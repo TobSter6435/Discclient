@@ -10,10 +10,12 @@ import {
 } from "react";
 import {
   AccountDetails,
+  BookmarkEntry,
   ChannelSummary,
   CustomEmoji,
   DiscordUser,
   DmChannel,
+  EditRevision,
   GatewayEvent,
   GifResult,
   GuildFolder,
@@ -22,6 +24,7 @@ import {
   GuildSummary,
   LocalProfileOverride,
   Message,
+  PendingAction,
   ProfileOverridesMap,
   ReadStateEntry,
   ReadySnapshot,
@@ -34,13 +37,16 @@ import {
   closeDmChannel,
   createChannelInvite,
   displayNameOf,
+  flushOfflineActions,
   formatDmTitle,
   formatError,
+  getChannelMessageLogs,
   getDmAvatar,
   getFavoriteGifs,
   getGuildChannels,
   isSnowflakeNewer,
   leaveGuild,
+  listOfflineActions,
   listSavedAccounts,
   loadClientSettings,
   loadProfileOverrides,
@@ -49,6 +55,9 @@ import {
   onGatewayEvent,
   openDm,
   prefetchChannelMessages,
+  recordMessageDeleteLog,
+  recordMessageEditLog,
+  removeOfflineAction,
   removeRelationship,
   removeSavedAccount,
   resetProfileOverride,
@@ -68,6 +77,7 @@ import {
   updateGuildNickname,
   updateGuildSettings,
   updateOwnStatus,
+  upsertBookmark,
 } from "../lib/api";
 import {
   ClientSettings,
@@ -77,16 +87,24 @@ import {
   mergeClientSettings,
   resolveEffectiveUser,
 } from "../lib/settings";
+import {
+  BookmarksDrawer,
+  FastInboxDrawer,
+  InboxItem,
+} from "./BookmarksAndInbox";
 import { ChatView } from "./ChatView";
 import { FriendsView } from "./FriendsView";
 import {
+  IconBookmark,
   IconCpu,
   IconEdit,
   IconHash,
+  IconInbox,
   IconMail,
   IconNitro,
   IconStar,
   IconUsers,
+  IconWifiOff,
 } from "./Icons";
 import { NitroJokePage } from "./NitroJokePage";
 import { CustomizeUserModal } from "./ProfileEditor";
@@ -248,8 +266,22 @@ export function MainShell({
     Record<string, boolean>
   >({});
   const [editedMessageHistory, setEditedMessageHistory] = useState<
-    Record<string, string[]>
+    Record<string, EditRevision[]>
   >({});
+  const [bookmarksOpen, setBookmarksOpen] = useState(false);
+  const [inboxOpen, setInboxOpen] = useState(false);
+  const [browserOnline, setBrowserOnline] = useState(() =>
+    typeof navigator !== "undefined" ? navigator.onLine : true
+  );
+  const [pendingActions, setPendingActions] = useState<PendingAction[]>([]);
+  const [flushingQueue, setFlushingQueue] = useState(false);
+  const [splitTarget, setSplitTarget] = useState<
+    | null
+    | { kind: "dm"; channelId: string }
+    | { kind: "guild"; guildId: string; channelId: string }
+  >(null);
+  const [splitRatio, setSplitRatio] = useState(0.5);
+  const splitContainerRef = useRef<HTMLDivElement | null>(null);
   const [channelMenu, setChannelMenu] = useState<{
     x: number;
     y: number;
@@ -562,6 +594,20 @@ export function MainShell({
         e.preventDefault();
         setSettingsTab(null);
         setVisualEditMode((prev) => !prev);
+        return;
+      }
+
+      if (mod && !e.shiftKey && e.key.toLowerCase() === "b") {
+        e.preventDefault();
+        setInboxOpen(false);
+        setBookmarksOpen((prev) => !prev);
+        return;
+      }
+
+      if (mod && !e.shiftKey && e.key.toLowerCase() === "i") {
+        e.preventDefault();
+        setBookmarksOpen(false);
+        setInboxOpen((prev) => !prev);
         return;
       }
 
@@ -982,10 +1028,21 @@ export function MainShell({
                   event.update.content !== m.content &&
                   m.content.trim().length > 0
                 ) {
+                  const rev: EditRevision = {
+                    content: m.content,
+                    edited_at: Math.floor(Date.now() / 1000),
+                  };
                   setEditedMessageHistory((hist) => ({
                     ...hist,
-                    [m.id]: [...(hist[m.id] ?? []), m.content],
+                    [m.id]: [...(hist[m.id] ?? []), rev],
                   }));
+                  void recordMessageEditLog({
+                    messageId: m.id,
+                    channelId: m.channel_id,
+                    previousContent: m.content,
+                    newContent: event.update.content,
+                    editedTimestamp: event.update.edited_timestamp,
+                  }).catch(() => {});
                 }
                 return {
                   ...m,
@@ -1061,8 +1118,10 @@ export function MainShell({
         case "message_delete":
           if (isPluginOn(settingsRef.current, "message_logger")) {
             setDeletedMessageIds((prev) => ({ ...prev, [event.id]: true }));
+            void recordMessageDeleteLog(event.id, true).catch(() => {});
           } else {
             removeMessage(event.channel_id, event.id);
+            void recordMessageDeleteLog(event.id, false).catch(() => {});
           }
           break;
         case "ping":
@@ -1360,6 +1419,285 @@ export function MainShell({
     },
     [onUserUpdated, user]
   );
+
+  // Track browser online/offline transitions + load any pending offline queue items on boot.
+  useEffect(() => {
+    const onOnline = () => setBrowserOnline(true);
+    const onOffline = () => setBrowserOnline(false);
+    window.addEventListener("online", onOnline);
+    window.addEventListener("offline", onOffline);
+    void listOfflineActions()
+      .then(setPendingActions)
+      .catch(() => {});
+    return () => {
+      window.removeEventListener("online", onOnline);
+      window.removeEventListener("offline", onOffline);
+    };
+  }, []);
+
+  const refreshOfflineQueue = useCallback(() => {
+    void listOfflineActions()
+      .then(setPendingActions)
+      .catch(() => {});
+  }, []);
+
+  const handleFlushOfflineQueue = useCallback(
+    async (singleActionId?: number) => {
+      if (flushingQueue) return;
+      setFlushingQueue(true);
+      try {
+        const results = await flushOfflineActions(singleActionId ?? null);
+        let sentCount = 0;
+        for (const r of results) {
+          if (r.ok && r.message && r.temp_id) {
+            replaceOptimisticMessage(r.temp_id, r.message);
+            sentCount += 1;
+          } else if (r.ok && r.message) {
+            upsertMessage(r.message, false);
+            sentCount += 1;
+          }
+        }
+        if (sentCount > 0) {
+          showToast(
+            `Flushed ${sentCount} queued offline action${
+              sentCount === 1 ? "" : "s"
+            }`
+          );
+        }
+        refreshOfflineQueue();
+      } catch (err) {
+        showToast(formatError(err));
+      } finally {
+        setFlushingQueue(false);
+      }
+    },
+    [
+      flushingQueue,
+      refreshOfflineQueue,
+      replaceOptimisticMessage,
+      showToast,
+      upsertMessage,
+    ]
+  );
+
+  const handleCancelQueuedAction = useCallback(
+    (actionId: number, channelId: string, tempId: string) => {
+      void removeOfflineAction(actionId)
+        .then(() => {
+          removeMessage(channelId, tempId);
+          refreshOfflineQueue();
+          showToast("Cancelled queued message");
+        })
+        .catch(() => {});
+    },
+    [refreshOfflineQueue, removeMessage, showToast]
+  );
+
+  // Auto-flush pending offline actions in FIFO order as soon as connection recovers!
+  const isOffline =
+    !browserOnline ||
+    gatewayState === "reconnecting" ||
+    gatewayState === "error";
+
+  useEffect(() => {
+    if (
+      !isOffline &&
+      gatewayState === "connected" &&
+      pendingActions.length > 0 &&
+      !flushingQueue
+    ) {
+      void handleFlushOfflineQueue();
+    }
+  }, [
+    isOffline,
+    gatewayState,
+    pendingActions.length,
+    flushingQueue,
+    handleFlushOfflineQueue,
+  ]);
+
+  // Hydrate persisted SQLite deleted/edited message logs whenever viewing a channel.
+  useEffect(() => {
+    if (!activeChannelId) return;
+    let cancelled = false;
+    void getChannelMessageLogs(activeChannelId)
+      .then((logs) => {
+        if (cancelled) return;
+        if (logs.deleted_ids.length > 0) {
+          setDeletedMessageIds((prev) => {
+            const next = { ...prev };
+            for (const id of logs.deleted_ids) next[id] = true;
+            return next;
+          });
+        }
+        if (Object.keys(logs.edit_history).length > 0) {
+          setEditedMessageHistory((prev) => ({ ...prev, ...logs.edit_history }));
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [activeChannelId]);
+
+  const handleBookmarkMessage = useCallback(
+    (entry: BookmarkEntry) => {
+      void upsertBookmark(entry)
+        .then(() => showToast("Saved message to Bookmarks (Ctrl+B)"))
+        .catch((err) => showToast(formatError(err)));
+    },
+    [showToast]
+  );
+
+  const handleJumpToBookmark = useCallback(
+    (entry: BookmarkEntry) => {
+      if (entry.guild_id) {
+        navigateView(
+          {
+            kind: "guild",
+            guildId: entry.guild_id,
+            channelId: entry.channel_id,
+          },
+          false
+        );
+      } else {
+        navigateView({ kind: "dm", channelId: entry.channel_id }, false);
+      }
+    },
+    [navigateView]
+  );
+
+  const handleOpenChannelSplit = useCallback(
+    (channelId: string) => {
+      const dm = privateChannels.find((d) => d.id === channelId);
+      if (dm) {
+        setSplitTarget({ kind: "dm", channelId: dm.id });
+        showToast(`Opened ${formatDmTitle(dm)} in Split-View`);
+        return;
+      }
+      for (const g of guilds) {
+        const ch = g.channels.find((c) => c.id === channelId);
+        if (ch) {
+          setSplitTarget({ kind: "guild", guildId: g.id, channelId: ch.id });
+          showToast(`Opened #${ch.name} in Split-View`);
+          return;
+        }
+      }
+    },
+    [guilds, privateChannels, showToast]
+  );
+
+  const handleToggleSplitView = useCallback(() => {
+    if (splitTarget) {
+      setSplitTarget(null);
+      return;
+    }
+    // Open the next most recent DM (or current channel) in Split-View immediately!
+    const fallbackDm =
+      privateChannels.find(
+        (d) => !d.is_message_request && d.id !== activeChannelId
+      ) ?? privateChannels[0];
+    if (fallbackDm) {
+      setSplitTarget({ kind: "dm", channelId: fallbackDm.id });
+      showToast(
+        "Split-View opened — Shift+Click any channel or DM to swap the right pane"
+      );
+    } else if (view.kind === "guild" && view.channelId) {
+      setSplitTarget({
+        kind: "guild",
+        guildId: view.guildId,
+        channelId: view.channelId,
+      });
+    }
+  }, [activeChannelId, privateChannels, showToast, splitTarget, view]);
+
+  function startSplitResize(e: ReactMouseEvent) {
+    e.preventDefault();
+    const box = splitContainerRef.current?.getBoundingClientRect();
+    if (!box) return;
+    function onMove(ev: MouseEvent) {
+      const next = (ev.clientX - box!.left) / Math.max(1, box!.width);
+      setSplitRatio(Math.min(0.72, Math.max(0.28, next)));
+    }
+    function onUp() {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    }
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  }
+
+  const inboxItems = useMemo<InboxItem[]>(() => {
+    const out: InboxItem[] = [];
+    for (const dm of privateChannels) {
+      if (dm.is_message_request) continue;
+      const rs = readStates[dm.id];
+      const mentions = rs?.mention_count ?? 0;
+      const unread =
+        mentions > 0 ||
+        isSnowflakeNewer(dm.last_message_id, rs?.last_message_id);
+      if (!unread) continue;
+      const cachedList = messagesByChannel[dm.id];
+      const lastMsg =
+        cachedList && cachedList.length > 0
+          ? cachedList[cachedList.length - 1]
+          : null;
+      const peer = dm.kind === 1 ? dm.recipients[0] : null;
+      out.push({
+        id: `dm-${dm.id}`,
+        channelId: dm.id,
+        guildId: null,
+        channelLabel: formatDmTitle(dm),
+        authorName: lastMsg
+          ? displayNameOf(lastMsg.author)
+          : peer
+            ? displayNameOf(peer)
+            : formatDmTitle(dm),
+        authorAvatar:
+          lastMsg?.author.avatar_url ??
+          getDmAvatar(dm) ??
+          user.avatar_url,
+        content: lastMsg?.content ?? "Unread Direct Message",
+        timestamp: lastMsg?.timestamp ?? "",
+        mentionCount: mentions,
+        messageId: dm.last_message_id ?? lastMsg?.id ?? null,
+      });
+    }
+    for (const g of guilds) {
+      if (mutedGuildIds.has(g.id)) continue;
+      for (const ch of g.channels) {
+        const rs = readStates[ch.id];
+        const mentions = rs?.mention_count ?? 0;
+        if (mentions <= 0) continue;
+        const cachedList = messagesByChannel[ch.id];
+        const lastMsg =
+          cachedList && cachedList.length > 0
+            ? cachedList[cachedList.length - 1]
+            : null;
+        out.push({
+          id: `ch-${ch.id}`,
+          channelId: ch.id,
+          guildId: g.id,
+          channelLabel: `#${ch.name} · ${g.name}`,
+          authorName: lastMsg ? displayNameOf(lastMsg.author) : g.name,
+          authorAvatar:
+            lastMsg?.author.avatar_url ?? g.icon_url ?? user.avatar_url,
+          content: lastMsg?.content ?? `${mentions} unread mention(s)`,
+          timestamp: lastMsg?.timestamp ?? "",
+          mentionCount: mentions,
+          messageId: ch.last_message_id ?? lastMsg?.id ?? null,
+        });
+      }
+    }
+    return out;
+  }, [
+    guilds,
+    messagesByChannel,
+    mutedGuildIds,
+    privateChannels,
+    readStates,
+    user.avatar_url,
+  ]);
 
   const handleOpenChannelContextMenu = useCallback(
     (e: ReactMouseEvent, channel: ChannelSummary) => {
@@ -2258,6 +2596,7 @@ export function MainShell({
           onQuickStatusChange={handleQuickStatusChange}
           onOpenQuickSwitcher={() => setQuickOpen({ openInNewTab: false })}
           onSelectChannel={handleSelectChannel}
+          onOpenChannelSplit={handleOpenChannelSplit}
           onSelectGuild={handleSelectGuildSync}
           onToggleShowHidden={handleToggleShowHidden}
           onToggleFavoriteGuild={handleToggleFavoriteGuild}
@@ -2377,6 +2716,24 @@ export function MainShell({
             </button>
             <button
               type="button"
+              className="browser-tab-new"
+              onClick={() => setBookmarksOpen((p) => !p)}
+              title="Bookmarks Drawer (Ctrl+B)"
+              aria-label="Open Bookmarks"
+            >
+              <IconBookmark size={13} />
+            </button>
+            <button
+              type="button"
+              className="browser-tab-new"
+              onClick={() => setInboxOpen((p) => !p)}
+              title={`Fast Inbox (Ctrl+I)${inboxItems.length > 0 ? ` — ${inboxItems.length} unread` : ""}`}
+              aria-label="Open Fast Inbox"
+            >
+              <IconInbox size={13} />
+            </button>
+            <button
+              type="button"
               className={
                 visualEditMode
                   ? "browser-tab-new browser-tab-edit-active"
@@ -2391,6 +2748,33 @@ export function MainShell({
             >
               <IconEdit size={13} />
             </button>
+          </div>
+        )}
+
+        {(isOffline || pendingActions.length > 0) && (
+          <div className="offline-status-bar" role="status">
+            <span className="offline-bar-left">
+              <IconWifiOff size={14} />
+              <span>
+                {isOffline
+                  ? isPluginOn(settings, "offline_action_queue")
+                    ? "Offline — outgoing messages will queue automatically and send on reconnect."
+                    : "Offline — waiting for Discord Gateway to reconnect…"
+                  : `${pendingActions.length} queued offline action${
+                      pendingActions.length === 1 ? "" : "s"
+                    } ready to send`}
+              </span>
+            </span>
+            {pendingActions.length > 0 && !isOffline && (
+              <button
+                type="button"
+                className="btn-subtle btn-compact"
+                disabled={flushingQueue}
+                onClick={() => void handleFlushOfflineQueue()}
+              >
+                {flushingQueue ? "Sending…" : "Send Queued Now"}
+              </button>
+            )}
           </div>
         )}
 
@@ -2595,93 +2979,218 @@ export function MainShell({
             onOpenProfile={() => setSettingsTab("profile")}
             onOpenDeclutter={() => setSettingsTab("layout")}
           />
-        ) : activeDm ? (
-          <ChatView
-            channelId={activeDm.id}
-            guildId={null}
-            settings={settings}
-            profileOverrides={profileOverrides}
-            deletedMessageIds={deletedMessageIds}
-            editedMessageHistory={editedMessageHistory}
-            title={activeDmCustomTitle}
-            subtitle={
-              activeDm.kind === 3
-                ? `${activeDm.recipients.length + 1} members`
-                : null
-            }
-            avatarUrl={getDmAvatar(activeDm)}
-            dmPeer={activeDm.kind === 1 ? activeDm.recipients[0] ?? null : null}
-            isGroupDm={activeDm.kind === 3}
-            isChannelHash={false}
-            isLocked={false}
-            gatewayConnected={gatewayState === "connected"}
-            ignoredUserIds={ignoredUserIds}
-            typingNames={activeTypingNames}
-            currentUser={user}
-            messages={messagesByChannel[activeDm.id] ?? []}
-            hasCachedChannel={activeDm.id in messagesByChannel}
-            draft={draftsByChannel[activeDm.id] ?? ""}
-            customEmojis={customEmojis}
-            guildStickers={guildStickers}
-            knownUsers={knownUsers}
-            guildRoles={[]}
-            guildChannels={[]}
-            favoriteGifs={favoriteGifs}
-            favGifsLoading={favGifsLoading}
-            favGifsError={favGifsError}
-            onRefreshFavoriteGifs={() => loadFavoriteGifs(true)}
-            onToggleFavoriteGif={handleToggleFavoriteGif}
-            onDraftChange={setChannelDraft}
-            onSetMessages={setChannelMessages}
-            onPrependMessages={prependChannelMessages}
-            onUpsertMessage={(m) => upsertMessage(m, false)}
-            onReplaceOptimistic={replaceOptimisticMessage}
-            onRemoveMessage={removeMessage}
-            onOpenUserProfile={handleOpenUserProfile}
-            onOpenUserMenu={handleOpenUserMenu}
-            onCustomizeUserLocally={setCustomizeUserTarget}
-            onNotify={showToast}
-          />
-        ) : activeGuildChannel ? (
-          <ChatView
-            channelId={activeGuildChannel.id}
-            guildId={selectedGuild?.id ?? null}
-            settings={settings}
-            profileOverrides={profileOverrides}
-            deletedMessageIds={deletedMessageIds}
-            editedMessageHistory={editedMessageHistory}
-            title={activeGuildChannel.name}
-            subtitle={activeGuildChannel.topic}
-            isChannelHash={true}
-            isLocked={activeGuildChannel.can_view === false}
-            gatewayConnected={gatewayState === "connected"}
-            ignoredUserIds={ignoredUserIds}
-            typingNames={activeTypingNames}
-            currentUser={user}
-            messages={messagesByChannel[activeGuildChannel.id] ?? []}
-            hasCachedChannel={activeGuildChannel.id in messagesByChannel}
-            draft={draftsByChannel[activeGuildChannel.id] ?? ""}
-            customEmojis={customEmojis}
-            guildStickers={guildStickers}
-            knownUsers={knownUsers}
-            guildRoles={selectedGuild?.roles ?? []}
-            guildChannels={selectedGuild?.channels ?? []}
-            favoriteGifs={favoriteGifs}
-            favGifsLoading={favGifsLoading}
-            favGifsError={favGifsError}
-            onRefreshFavoriteGifs={() => loadFavoriteGifs(true)}
-            onToggleFavoriteGif={handleToggleFavoriteGif}
-            onDraftChange={setChannelDraft}
-            onSetMessages={setChannelMessages}
-            onPrependMessages={prependChannelMessages}
-            onUpsertMessage={(m) => upsertMessage(m, false)}
-            onReplaceOptimistic={replaceOptimisticMessage}
-            onRemoveMessage={removeMessage}
-            onOpenUserProfile={handleOpenUserProfile}
-            onOpenUserMenu={handleOpenUserMenu}
-            onCustomizeUserLocally={setCustomizeUserTarget}
-            onNotify={showToast}
-          />
+        ) : activeDm || activeGuildChannel ? (
+          <div className="split-workspace" ref={splitContainerRef}>
+            <div
+              className="split-pane"
+              style={
+                splitTarget
+                  ? { flex: `0 0 ${Math.round(splitRatio * 100)}%` }
+                  : { flex: 1 }
+              }
+            >
+              {activeDm ? (
+                <ChatView
+                  channelId={activeDm.id}
+                  guildId={null}
+                  settings={settings}
+                  profileOverrides={profileOverrides}
+                  deletedMessageIds={deletedMessageIds}
+                  editedMessageHistory={editedMessageHistory}
+                  isOffline={isOffline}
+                  title={activeDmCustomTitle}
+                  subtitle={
+                    activeDm.kind === 3
+                      ? `${activeDm.recipients.length + 1} members`
+                      : null
+                  }
+                  avatarUrl={getDmAvatar(activeDm)}
+                  dmPeer={
+                    activeDm.kind === 1 ? activeDm.recipients[0] ?? null : null
+                  }
+                  isGroupDm={activeDm.kind === 3}
+                  isChannelHash={false}
+                  isLocked={false}
+                  gatewayConnected={gatewayState === "connected"}
+                  ignoredUserIds={ignoredUserIds}
+                  typingNames={activeTypingNames}
+                  currentUser={user}
+                  messages={messagesByChannel[activeDm.id] ?? []}
+                  hasCachedChannel={activeDm.id in messagesByChannel}
+                  draft={draftsByChannel[activeDm.id] ?? ""}
+                  customEmojis={customEmojis}
+                  guildStickers={guildStickers}
+                  knownUsers={knownUsers}
+                  guildRoles={[]}
+                  guildChannels={[]}
+                  favoriteGifs={favoriteGifs}
+                  favGifsLoading={favGifsLoading}
+                  favGifsError={favGifsError}
+                  onRefreshFavoriteGifs={() => loadFavoriteGifs(true)}
+                  onToggleFavoriteGif={handleToggleFavoriteGif}
+                  onDraftChange={setChannelDraft}
+                  onSetMessages={setChannelMessages}
+                  onPrependMessages={prependChannelMessages}
+                  onUpsertMessage={(m) => upsertMessage(m, false)}
+                  onReplaceOptimistic={replaceOptimisticMessage}
+                  onRemoveMessage={removeMessage}
+                  onOpenUserProfile={handleOpenUserProfile}
+                  onOpenUserMenu={handleOpenUserMenu}
+                  onCustomizeUserLocally={setCustomizeUserTarget}
+                  onBookmarkMessage={handleBookmarkMessage}
+                  onOpenBookmarks={() => setBookmarksOpen(true)}
+                  onOpenInbox={() => setInboxOpen(true)}
+                  onToggleSplitView={handleToggleSplitView}
+                  onRetryQueuedAction={(aid) =>
+                    void handleFlushOfflineQueue(aid)
+                  }
+                  onCancelQueuedAction={handleCancelQueuedAction}
+                  onOfflineActionQueued={refreshOfflineQueue}
+                  onNotify={showToast}
+                />
+              ) : activeGuildChannel ? (
+                <ChatView
+                  channelId={activeGuildChannel.id}
+                  guildId={selectedGuild?.id ?? null}
+                  settings={settings}
+                  profileOverrides={profileOverrides}
+                  deletedMessageIds={deletedMessageIds}
+                  editedMessageHistory={editedMessageHistory}
+                  isOffline={isOffline}
+                  title={activeGuildChannel.name}
+                  subtitle={activeGuildChannel.topic}
+                  isChannelHash={true}
+                  isLocked={activeGuildChannel.can_view === false}
+                  gatewayConnected={gatewayState === "connected"}
+                  ignoredUserIds={ignoredUserIds}
+                  typingNames={activeTypingNames}
+                  currentUser={user}
+                  messages={messagesByChannel[activeGuildChannel.id] ?? []}
+                  hasCachedChannel={activeGuildChannel.id in messagesByChannel}
+                  draft={draftsByChannel[activeGuildChannel.id] ?? ""}
+                  customEmojis={customEmojis}
+                  guildStickers={guildStickers}
+                  knownUsers={knownUsers}
+                  guildRoles={selectedGuild?.roles ?? []}
+                  guildChannels={selectedGuild?.channels ?? []}
+                  favoriteGifs={favoriteGifs}
+                  favGifsLoading={favGifsLoading}
+                  favGifsError={favGifsError}
+                  onRefreshFavoriteGifs={() => loadFavoriteGifs(true)}
+                  onToggleFavoriteGif={handleToggleFavoriteGif}
+                  onDraftChange={setChannelDraft}
+                  onSetMessages={setChannelMessages}
+                  onPrependMessages={prependChannelMessages}
+                  onUpsertMessage={(m) => upsertMessage(m, false)}
+                  onReplaceOptimistic={replaceOptimisticMessage}
+                  onRemoveMessage={removeMessage}
+                  onOpenUserProfile={handleOpenUserProfile}
+                  onOpenUserMenu={handleOpenUserMenu}
+                  onCustomizeUserLocally={setCustomizeUserTarget}
+                  onBookmarkMessage={handleBookmarkMessage}
+                  onOpenBookmarks={() => setBookmarksOpen(true)}
+                  onOpenInbox={() => setInboxOpen(true)}
+                  onToggleSplitView={handleToggleSplitView}
+                  onRetryQueuedAction={(aid) =>
+                    void handleFlushOfflineQueue(aid)
+                  }
+                  onCancelQueuedAction={handleCancelQueuedAction}
+                  onOfflineActionQueued={refreshOfflineQueue}
+                  onNotify={showToast}
+                />
+              ) : null}
+            </div>
+
+            {splitTarget &&
+              (() => {
+                const splitDm =
+                  splitTarget.kind === "dm"
+                    ? privateChannels.find((d) => d.id === splitTarget.channelId) ??
+                      null
+                    : null;
+                const splitGuild =
+                  splitTarget.kind === "guild"
+                    ? guilds.find((g) => g.id === splitTarget.guildId) ?? null
+                    : null;
+                const splitCh =
+                  splitGuild && splitTarget.kind === "guild"
+                    ? splitGuild.channels.find(
+                        (c) => c.id === splitTarget.channelId
+                      ) ?? null
+                    : null;
+
+                if (!splitDm && !splitCh) return null;
+                const sChannelId = splitDm ? splitDm.id : splitCh!.id;
+                return (
+                  <>
+                    <div
+                      className="split-divider"
+                      onMouseDown={startSplitResize}
+                      title="Drag to resize Split-View panes"
+                      role="separator"
+                      aria-orientation="vertical"
+                    />
+                    <div className="split-pane" style={{ flex: 1 }}>
+                      <ChatView
+                        channelId={sChannelId}
+                        guildId={splitGuild?.id ?? null}
+                        settings={settings}
+                        profileOverrides={profileOverrides}
+                        deletedMessageIds={deletedMessageIds}
+                        editedMessageHistory={editedMessageHistory}
+                        isOffline={isOffline}
+                        isSplitPane
+                        title={splitDm ? formatDmTitle(splitDm) : splitCh!.name}
+                        subtitle={splitDm ? null : splitCh!.topic}
+                        avatarUrl={splitDm ? getDmAvatar(splitDm) : null}
+                        dmPeer={
+                          splitDm?.kind === 1
+                            ? splitDm.recipients[0] ?? null
+                            : null
+                        }
+                        isGroupDm={splitDm?.kind === 3}
+                        isChannelHash={!splitDm}
+                        isLocked={splitCh ? splitCh.can_view === false : false}
+                        gatewayConnected={gatewayState === "connected"}
+                        ignoredUserIds={ignoredUserIds}
+                        typingNames={[]}
+                        currentUser={user}
+                        messages={messagesByChannel[sChannelId] ?? []}
+                        hasCachedChannel={sChannelId in messagesByChannel}
+                        draft={draftsByChannel[sChannelId] ?? ""}
+                        customEmojis={customEmojis}
+                        guildStickers={guildStickers}
+                        knownUsers={knownUsers}
+                        guildRoles={splitGuild?.roles ?? []}
+                        guildChannels={splitGuild?.channels ?? []}
+                        favoriteGifs={favoriteGifs}
+                        favGifsLoading={favGifsLoading}
+                        favGifsError={favGifsError}
+                        onRefreshFavoriteGifs={() => loadFavoriteGifs(true)}
+                        onToggleFavoriteGif={handleToggleFavoriteGif}
+                        onDraftChange={setChannelDraft}
+                        onSetMessages={setChannelMessages}
+                        onPrependMessages={prependChannelMessages}
+                        onUpsertMessage={(m) => upsertMessage(m, false)}
+                        onReplaceOptimistic={replaceOptimisticMessage}
+                        onRemoveMessage={removeMessage}
+                        onOpenUserProfile={handleOpenUserProfile}
+                        onOpenUserMenu={handleOpenUserMenu}
+                        onCustomizeUserLocally={setCustomizeUserTarget}
+                        onBookmarkMessage={handleBookmarkMessage}
+                        onCloseSplitPane={() => setSplitTarget(null)}
+                        onRetryQueuedAction={(aid) =>
+                          void handleFlushOfflineQueue(aid)
+                        }
+                        onCancelQueuedAction={handleCancelQueuedAction}
+                        onOfflineActionQueued={refreshOfflineQueue}
+                        onNotify={showToast}
+                      />
+                    </div>
+                  </>
+                );
+              })()}
+          </div>
         ) : (
           <section className="main-pane">
             <div className="pane-empty">
@@ -3074,6 +3583,33 @@ export function MainShell({
           onSave={handleSaveProfileOverride}
           onReset={handleResetProfileOverride}
           onClose={() => setCustomizeUserTarget(null)}
+        />
+      )}
+
+      {/* Bookmarks Drawer (Ctrl+B) */}
+      {bookmarksOpen && (
+        <BookmarksDrawer
+          onJumpToBookmark={handleJumpToBookmark}
+          onClose={() => setBookmarksOpen(false)}
+          onNotify={showToast}
+        />
+      )}
+
+      {/* Unified Fast Inbox Drawer (Ctrl+I) */}
+      {inboxOpen && (
+        <FastInboxDrawer
+          items={inboxItems}
+          onOpenChannel={(chId, gId) => {
+            if (gId) {
+              navigateView({ kind: "guild", guildId: gId, channelId: chId }, false);
+            } else {
+              navigateView({ kind: "dm", channelId: chId }, false);
+            }
+          }}
+          onMarkRead={(chId, msgId) => markChannelRead(chId, msgId)}
+          onQuickReplySent={(msg) => upsertMessage(msg, false)}
+          onClose={() => setInboxOpen(false)}
+          onNotify={showToast}
         />
       )}
 

@@ -1214,30 +1214,58 @@ async fn request_json(
     path: &str,
     body: Option<Value>,
 ) -> Result<Value, String> {
-    let mut req = discord_request(client, token, method, path);
-    if let Some(payload) = body {
-        req = req.json(&payload);
-    }
+    const MAX_RATE_LIMIT_RETRIES: u8 = 3;
+    let mut attempt: u8 = 0;
 
-    let response = req.send().await.map_err(|err| {
-        if err.is_timeout() {
-            "Request to Discord timed out.".to_string()
-        } else {
-            "Could not reach Discord. Check your connection.".to_string()
+    loop {
+        let mut req = discord_request(client, token, method.clone(), path);
+        if let Some(payload) = body.as_ref() {
+            req = req.json(payload);
         }
-    })?;
 
-    let status = response.status();
-    if status == StatusCode::NO_CONTENT {
-        return Ok(Value::Null);
-    }
+        let response = req.send().await.map_err(|err| {
+            if err.is_timeout() {
+                "Request to Discord timed out.".to_string()
+            } else {
+                "Could not reach Discord. Check your connection.".to_string()
+            }
+        })?;
 
-    let raw_body = response.text().await.unwrap_or_default();
-    let json = serde_json::from_str::<Value>(&raw_body).unwrap_or(Value::Null);
-    if status.is_success() {
-        Ok(json)
-    } else {
-        Err(format_api_error(status, &raw_body, &json, path, token))
+        let status = response.status();
+        if status == StatusCode::NO_CONTENT {
+            return Ok(Value::Null);
+        }
+
+        let retry_after_header = response
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<f64>().ok());
+
+        let raw_body = response.text().await.unwrap_or_default();
+        let json = serde_json::from_str::<Value>(&raw_body).unwrap_or(Value::Null);
+
+        if status.is_success() {
+            return Ok(json);
+        }
+
+        if status == StatusCode::TOO_MANY_REQUESTS && attempt < MAX_RATE_LIMIT_RETRIES {
+            let body_retry = json.get("retry_after").and_then(|v| v.as_f64());
+            let secs = body_retry
+                .or(retry_after_header)
+                .unwrap_or(1.5)
+                .clamp(0.2, 10.0);
+            let wait_ms = (secs * 1000.0) as u64 + 100;
+            eprintln!(
+                "[discclient::rest] 429 rate-limited on {path}; retrying in {wait_ms}ms (attempt {}/{MAX_RATE_LIMIT_RETRIES})",
+                attempt + 1
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
+            attempt += 1;
+            continue;
+        }
+
+        return Err(format_api_error(status, &raw_body, &json, path, token));
     }
 }
 
@@ -3299,6 +3327,512 @@ pub async fn update_guild_folders_proto(
     Ok(())
 }
 
+// ============================================================================
+// Rich OpenGraph Metadata Fetcher (SSRF-safe, cached in SQLite)
+// ============================================================================
+
+fn decode_html_entities(input: &str) -> String {
+    input
+        .replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&#x27;", "'")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&nbsp;", " ")
+        .trim()
+        .to_string()
+}
+
+fn extract_attr(tag: &str, attr_name: &str) -> Option<String> {
+    let lower = tag.to_ascii_lowercase();
+    let needle = format!("{attr_name}=");
+    let pos = lower.find(&needle)?;
+    let rest = &tag[pos + needle.len()..];
+    let mut chars = rest.chars();
+    let quote = chars.next()?;
+    if quote == '"' || quote == '\'' {
+        let after = &rest[1..];
+        let end = after.find(quote)?;
+        Some(decode_html_entities(&after[..end]))
+    } else {
+        let end = rest
+            .find(|c: char| c.is_whitespace() || c == '>')
+            .unwrap_or(rest.len());
+        Some(decode_html_entities(&rest[..end]))
+    }
+}
+
+pub fn parse_opengraph_html(url: &str, html: &str) -> crate::cache::OpenGraphMeta {
+    let mut title: Option<String> = None;
+    let mut description: Option<String> = None;
+    let mut image: Option<String> = None;
+    let mut site_name: Option<String> = None;
+
+    let mut cursor = 0;
+    let lower_html = html.to_ascii_lowercase();
+    while let Some(rel_start) = lower_html[cursor..].find("<meta") {
+        let start = cursor + rel_start;
+        let Some(rel_end) = html[start..].find('>') else {
+            break;
+        };
+        let end = start + rel_end + 1;
+        let tag = &html[start..end];
+        cursor = end;
+
+        let prop = extract_attr(tag, "property")
+            .or_else(|| extract_attr(tag, "name"))
+            .map(|s| s.to_ascii_lowercase());
+        let content = extract_attr(tag, "content").filter(|s| !s.is_empty());
+
+        if let (Some(p), Some(val)) = (prop, content) {
+            match p.as_str() {
+                "og:title" | "twitter:title" if title.is_none() => title = Some(val),
+                "og:description" | "twitter:description" | "description"
+                    if description.is_none() =>
+                {
+                    description = Some(val);
+                }
+                "og:image" | "twitter:image" if image.is_none() => image = Some(val),
+                "og:site_name" if site_name.is_none() => site_name = Some(val),
+                _ => {}
+            }
+        }
+    }
+
+    if title.is_none() {
+        if let Some(ts) = lower_html.find("<title") {
+            if let Some(gt) = html[ts..].find('>') {
+                let body_start = ts + gt + 1;
+                if let Some(te) = lower_html[body_start..].find("</title>") {
+                    let raw_title = decode_html_entities(&html[body_start..body_start + te]);
+                    if !raw_title.is_empty() {
+                        title = Some(raw_title);
+                    }
+                }
+            }
+        }
+    }
+
+    crate::cache::OpenGraphMeta {
+        url: url.to_string(),
+        title,
+        description,
+        image,
+        site_name,
+    }
+}
+
+fn is_safe_public_http_url(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let lower = host.to_ascii_lowercase();
+    if lower == "localhost"
+        || lower.ends_with(".local")
+        || lower.ends_with(".internal")
+        || lower == "127.0.0.1"
+        || lower == "::1"
+        || lower.starts_with("10.")
+        || lower.starts_with("192.168.")
+        || lower.starts_with("169.254.")
+    {
+        return false;
+    }
+    true
+}
+
+pub async fn fetch_opengraph_metadata(
+    client: &reqwest::Client,
+    url: &str,
+) -> Result<crate::cache::OpenGraphMeta, String> {
+    if !is_safe_public_http_url(url) {
+        return Err("Unsupported or private URL for OpenGraph preview.".to_string());
+    }
+
+    let resp = client
+        .get(url)
+        .timeout(std::time::Duration::from_secs(6))
+        .header(ACCEPT, "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1")
+        .header(ACCEPT_LANGUAGE, "en-US,en;q=0.9")
+        .send()
+        .await
+        .map_err(|e| format!("Failed to fetch OpenGraph page: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("OpenGraph HTTP {}", resp.status().as_u16()));
+    }
+
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("Failed to read OpenGraph body: {e}"))?;
+    let slice = &bytes[..bytes.len().min(131_072)];
+    let html = String::from_utf8_lossy(slice);
+    Ok(parse_opengraph_html(url, &html))
+}
+
+// ============================================================================
+// Native Discord Voice Messages (Ogg/Opus Remuxer + 3-Step Upload Protocol)
+// ============================================================================
+
+const VOICE_MESSAGE_FLAG: u64 = 1 << 13; // 8192
+
+/// Encodes up to 256 waveform peak samples (`0..=255`) into Discord's base64 waveform string.
+pub fn encode_voice_waveform(samples: &[u8]) -> String {
+    if samples.is_empty() {
+        return STANDARD.encode([0u8; 32]);
+    }
+    let clamped: Vec<u8> = if samples.len() > 256 {
+        (0..256)
+            .map(|i| samples[i * samples.len() / 256])
+            .collect()
+    } else {
+        samples.to_vec()
+    };
+    STANDARD.encode(&clamped)
+}
+
+pub fn build_voice_message_payload(
+    uploaded_filename: &str,
+    duration_secs: f64,
+    waveform_b64: &str,
+    reply_to_message_id: Option<&str>,
+) -> Value {
+    let rounded_dur = (duration_secs.clamp(0.1, 1200.0) * 100.0).round() / 100.0;
+    let mut payload = serde_json::json!({
+        "flags": VOICE_MESSAGE_FLAG,
+        "attachments": [{
+            "id": "0",
+            "filename": "voice-message.ogg",
+            "uploaded_filename": uploaded_filename,
+            "duration_secs": rounded_dur,
+            "waveform": waveform_b64,
+        }]
+    });
+    if let Some(ref_id) = reply_to_message_id.filter(|s| !s.is_empty()) {
+        payload["message_reference"] = serde_json::json!({ "message_id": ref_id });
+    }
+    payload
+}
+
+/// Computes Ogg CRC32 (polynomial 0x04C11DB7, MSB-first, zero initial/final XOR).
+fn ogg_crc32(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0;
+    for &b in data {
+        crc ^= (b as u32) << 24;
+        for _ in 0..8 {
+            if (crc & 0x8000_0000) != 0 {
+                crc = (crc << 1) ^ 0x04C1_1DB7;
+            } else {
+                crc <<= 1;
+            }
+        }
+    }
+    crc
+}
+
+fn write_ogg_page(
+    out: &mut Vec<u8>,
+    header_type: u8,
+    granule_pos: u64,
+    serial: u32,
+    seq: u32,
+    packets: &[&[u8]],
+) {
+    let mut seg_table: Vec<u8> = Vec::new();
+    let mut body_len = 0usize;
+    for pkt in packets {
+        let mut rem = pkt.len();
+        while rem >= 255 {
+            seg_table.push(255);
+            rem -= 255;
+        }
+        seg_table.push(rem as u8);
+        body_len += pkt.len();
+    }
+
+    let start = out.len();
+    out.reserve(27 + seg_table.len() + body_len);
+    out.extend_from_slice(b"OggS");
+    out.push(0); // version
+    out.push(header_type);
+    out.extend_from_slice(&granule_pos.to_le_bytes());
+    out.extend_from_slice(&serial.to_le_bytes());
+    out.extend_from_slice(&seq.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // CRC placeholder
+    out.push(seg_table.len() as u8);
+    out.extend_from_slice(&seg_table);
+    for pkt in packets {
+        out.extend_from_slice(pkt);
+    }
+
+    let crc = ogg_crc32(&out[start..]);
+    out[start + 22..start + 26].copy_from_slice(&crc.to_le_bytes());
+}
+
+/// Wraps raw Opus packets (48 kHz mono, 20 ms / 960 samples per packet) in a valid Ogg/Opus container.
+pub fn wrap_opus_packets_in_ogg(packets: &[&[u8]]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let serial: u32 = 0x4453_4343; // "DSCC"
+
+    // Page 0: OpusHead (BOS)
+    let mut opus_head = Vec::with_capacity(19);
+    opus_head.extend_from_slice(b"OpusHead");
+    opus_head.push(1); // version
+    opus_head.push(1); // channels = mono
+    opus_head.extend_from_slice(&312u16.to_le_bytes()); // pre-skip
+    opus_head.extend_from_slice(&48_000u32.to_le_bytes()); // input sample rate
+    opus_head.extend_from_slice(&0i16.to_le_bytes()); // output gain
+    opus_head.push(0); // channel mapping family
+    write_ogg_page(&mut out, 0x02, 0, serial, 0, &[&opus_head]);
+
+    // Page 1: OpusTags
+    let vendor = b"discclient";
+    let mut opus_tags = Vec::with_capacity(16 + vendor.len());
+    opus_tags.extend_from_slice(b"OpusTags");
+    opus_tags.extend_from_slice(&(vendor.len() as u32).to_le_bytes());
+    opus_tags.extend_from_slice(vendor);
+    opus_tags.extend_from_slice(&0u32.to_le_bytes()); // 0 user comments
+    write_ogg_page(&mut out, 0x00, 0, serial, 1, &[&opus_tags]);
+
+    // Audio pages (group up to 10 Opus frames per page for compact overhead)
+    let mut granule: u64 = 312;
+    let mut seq: u32 = 2;
+    let chunks: Vec<&[&[u8]]> = packets.chunks(10).collect();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        granule += (chunk.len() as u64) * 960;
+        let flags = if idx + 1 == chunks.len() { 0x04 } else { 0x00 }; // EOS on last page
+        write_ogg_page(&mut out, flags, granule, serial, seq, chunk);
+        seq += 1;
+    }
+
+    out
+}
+
+fn read_ebml_vint(data: &[u8], pos: &mut usize, mask_leading: bool) -> Option<u64> {
+    if *pos >= data.len() {
+        return None;
+    }
+    let first = data[*pos];
+    if first == 0 {
+        return None;
+    }
+    let width = first.leading_zeros() as usize + 1;
+    if width > 8 || *pos + width > data.len() {
+        return None;
+    }
+    let mut val = if mask_leading {
+        (first & ((1u8 << (8 - width)) - 1)) as u64
+    } else {
+        first as u64
+    };
+    for i in 1..width {
+        val = (val << 8) | (data[*pos + i] as u64);
+    }
+    *pos += width;
+    Some(val)
+}
+
+/// Extracts raw Opus frames from a WebM/Matroska recording produced by WebView `MediaRecorder`.
+fn extract_opus_frames_from_webm(data: &[u8]) -> Vec<&[u8]> {
+    let mut frames = Vec::new();
+    let mut pos = 0usize;
+
+    while pos < data.len() {
+        let Some(elem_id) = read_ebml_vint(data, &mut pos, false) else {
+            break;
+        };
+        let Some(size) = read_ebml_vint(data, &mut pos, true) else {
+            break;
+        };
+
+        // Container elements we descend into: Segment (0x18538067), Cluster (0x1F43B675), BlockGroup (0xA0)
+        if elem_id == 0x1853_8067 || elem_id == 0x1F43_B675 || elem_id == 0xA0 {
+            continue;
+        }
+
+        // Unknown-size element (all 1s)
+        let elem_len = if size == 0x00FF_FFFF_FFFF_FFFF || size == 0x7F {
+            data.len().saturating_sub(pos)
+        } else {
+            (size as usize).min(data.len().saturating_sub(pos))
+        };
+
+        // SimpleBlock (0xA3) or Block (0xA1)
+        if elem_id == 0xA3 || elem_id == 0xA1 {
+            let block = &data[pos..pos + elem_len];
+            let mut bp = 0usize;
+            if read_ebml_vint(block, &mut bp, true).is_some() && bp + 3 < block.len() {
+                // Skip 2-byte signed timecode + 1-byte flags
+                bp += 3;
+                let payload = &block[bp..];
+                if !payload.is_empty() {
+                    frames.push(payload);
+                }
+            }
+        }
+
+        pos += elem_len;
+    }
+
+    frames
+}
+
+/// Ensures recorded audio bytes are valid Ogg/Opus for Discord voice messages.
+pub fn ensure_ogg_opus(raw_bytes: &[u8]) -> Result<Vec<u8>, String> {
+    if raw_bytes.len() < 16 {
+        return Err("Voice recording is empty.".to_string());
+    }
+    if raw_bytes.starts_with(b"OggS") {
+        return Ok(raw_bytes.to_vec());
+    }
+
+    // Pure-Rust WebM/Opus -> Ogg/Opus remux (zero external binaries needed!)
+    if raw_bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+        let frames = extract_opus_frames_from_webm(raw_bytes);
+        if !frames.is_empty() {
+            return Ok(wrap_opus_packets_in_ogg(&frames));
+        }
+    }
+
+    // Fallback: transcode via ffmpeg (WAV/MP4/WebM -> 48kHz mono Ogg/Opus) if installed.
+    let mut child = std::process::Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            "pipe:0",
+            "-c:a",
+            "libopus",
+            "-b:a",
+            "48k",
+            "-ac",
+            "1",
+            "-ar",
+            "48000",
+            "-f",
+            "ogg",
+            "pipe:1",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|_| {
+            "Audio format is not Ogg/Opus and ffmpeg was not found to convert it.".to_string()
+        })?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        use std::io::Write;
+        let _ = stdin.write_all(raw_bytes);
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("Failed waiting for ffmpeg: {e}"))?;
+    if output.status.success() && output.stdout.starts_with(b"OggS") {
+        Ok(output.stdout)
+    } else {
+        let err = String::from_utf8_lossy(&output.stderr);
+        Err(format!("Failed to encode voice message to Ogg/Opus: {err}"))
+    }
+}
+
+/// Sends a real native Discord voice message via the 3-step attachments upload protocol.
+pub async fn send_voice_message(
+    client: &reqwest::Client,
+    token: &str,
+    channel_id: &str,
+    audio_base64: &str,
+    duration_secs: f64,
+    waveform_samples: &[u8],
+    reply_to_message_id: Option<&str>,
+) -> Result<Message, String> {
+    let raw_bytes = STANDARD
+        .decode(audio_base64.trim())
+        .map_err(|_| "Voice audio payload is not valid base64.".to_string())?;
+    if raw_bytes.len() > MAX_UPLOAD_BYTES {
+        return Err("Voice recording exceeds the upload size limit.".to_string());
+    }
+
+    let ogg_bytes = ensure_ogg_opus(&raw_bytes)?;
+    let waveform_b64 = encode_voice_waveform(waveform_samples);
+
+    // Step 1: Request signed GCS upload slot from Discord
+    let slot_json = request_json(
+        client,
+        token,
+        Method::POST,
+        &format!("/channels/{channel_id}/attachments"),
+        Some(serde_json::json!({
+            "files": [{
+                "filename": "voice-message.ogg",
+                "file_size": ogg_bytes.len(),
+                "id": "0"
+            }]
+        })),
+    )
+    .await?;
+
+    let attachment_slot = slot_json
+        .get("attachments")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.first())
+        .ok_or_else(|| "Discord did not return an upload slot for voice message.".to_string())?;
+
+    let upload_url = attachment_slot
+        .get("upload_url")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "Missing upload_url from Discord attachment slot.".to_string())?;
+    let uploaded_filename = attachment_slot
+        .get("upload_filename")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "Missing upload_filename from Discord attachment slot.".to_string())?;
+
+    // Step 2: PUT raw Ogg/Opus bytes to signed upload URL
+    let put_resp = client
+        .put(upload_url)
+        .header("Content-Type", "audio/ogg")
+        .body(ogg_bytes)
+        .send()
+        .await
+        .map_err(|e| format!("Failed uploading voice audio to Discord CDN: {e}"))?;
+
+    if !put_resp.status().is_success() {
+        return Err(format!(
+            "Discord CDN rejected voice upload (HTTP {}).",
+            put_resp.status().as_u16()
+        ));
+    }
+
+    // Step 3: Commit voice message with flags = 8192 (IS_VOICE_MESSAGE)
+    let payload = build_voice_message_payload(
+        uploaded_filename,
+        duration_secs,
+        &waveform_b64,
+        reply_to_message_id,
+    );
+    let msg_json = request_json(
+        client,
+        token,
+        Method::POST,
+        &format!("/channels/{channel_id}/messages"),
+        Some(payload),
+    )
+    .await?;
+
+    parse_message(&msg_json)
+        .ok_or_else(|| "Voice message sent, but Discord returned an unexpected response.".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -3578,5 +4112,57 @@ mod tests {
         assert_eq!(decoded[0].color, Some(0x5865F2));
         assert_eq!(decoded[0].guild_ids, vec!["1001", "1002"]);
         assert_eq!(decoded[1].guild_ids, vec!["2001"]);
+    }
+
+    #[test]
+    fn encodes_voice_waveform_and_builds_flag_8192_payload() {
+        let samples: Vec<u8> = (0..300).map(|i| (i % 256) as u8).collect();
+        let b64 = super::encode_voice_waveform(&samples);
+        let decoded = STANDARD.decode(&b64).unwrap();
+        assert_eq!(decoded.len(), 256);
+
+        let payload = super::build_voice_message_payload(
+            "attachments/1/voice-message.ogg",
+            4.326,
+            &b64,
+            Some("999"),
+        );
+        assert_eq!(payload["flags"], 8192);
+        assert_eq!(
+            payload["attachments"][0]["uploaded_filename"],
+            "attachments/1/voice-message.ogg"
+        );
+        assert_eq!(payload["attachments"][0]["duration_secs"], 4.33);
+        assert_eq!(payload["attachments"][0]["waveform"], b64);
+        assert_eq!(payload["message_reference"]["message_id"], "999");
+    }
+
+    #[test]
+    fn wraps_opus_packets_into_valid_ogg_stream() {
+        let p1 = [0xf8u8, 0xff, 0xfe, 0x01, 0x02];
+        let p2 = [0xf8u8, 0xff, 0xfe, 0x03, 0x04];
+        let ogg = super::wrap_opus_packets_in_ogg(&[&p1, &p2]);
+        assert!(ogg.starts_with(b"OggS"));
+        assert!(ogg.windows(8).any(|w| w == b"OpusHead"));
+        assert!(ogg.windows(8).any(|w| w == b"OpusTags"));
+        // Round-trip through ensure_ogg_opus returns identically.
+        assert_eq!(super::ensure_ogg_opus(&ogg).unwrap(), ogg);
+    }
+
+    #[test]
+    fn parses_opengraph_meta_tags_safely() {
+        let html = r#"<html><head>
+            <meta property="og:title" content="Discclient &amp; Rust" />
+            <meta property="og:description" content="Ultra-fast client &quot;v0.2&quot;" />
+            <meta property="og:image" content="https://example.com/preview.png" />
+            <meta property="og:site_name" content="GitHub" />
+        </head></html>"#;
+        let og = super::parse_opengraph_html("https://github.com/example/repo", html);
+        assert_eq!(og.title.as_deref(), Some("Discclient & Rust"));
+        assert_eq!(og.description.as_deref(), Some("Ultra-fast client \"v0.2\""));
+        assert_eq!(og.image.as_deref(), Some("https://example.com/preview.png"));
+        assert_eq!(og.site_name.as_deref(), Some("GitHub"));
+        assert!(!super::is_safe_public_http_url("http://127.0.0.1:8080/secret"));
+        assert!(super::is_safe_public_http_url("https://medal.tv/games/valorant/clips/abc"));
     }
 }

@@ -294,6 +294,79 @@ export interface Message {
   referenced_message: ReferencedMessage | null;
   /** Local-only flag for optimistic messages before Discord confirms delivery. */
   pending?: boolean;
+  /** Local-only flags for offline queued messages. */
+  queuedOffline?: boolean;
+  queuedActionId?: number;
+  queuedError?: string | null;
+}
+
+export interface EditRevision {
+  content: string;
+  edited_at: number;
+}
+
+export interface ChannelMessageLogs {
+  deleted_ids: string[];
+  edit_history: Record<string, EditRevision[]>;
+}
+
+export interface PendingAction {
+  id: number;
+  action_type: "send_message" | "edit_message" | "delete_message" | "toggle_reaction" | string;
+  channel_id: string;
+  payload_json: string;
+  temp_id: string | null;
+  created_at: number;
+  status: string;
+  last_error: string | null;
+}
+
+export interface FlushedActionResult {
+  action_id: number;
+  action_type: string;
+  channel_id: string;
+  temp_id: string | null;
+  ok: boolean;
+  message: Message | null;
+  error: string | null;
+}
+
+export interface BookmarkEntry {
+  message_id: string;
+  channel_id: string;
+  guild_id: string | null;
+  channel_name: string;
+  author_name: string;
+  author_avatar: string;
+  content: string;
+  timestamp: string;
+  note: string;
+  tag: string;
+  created_at: number;
+}
+
+export interface OpenGraphMeta {
+  url: string;
+  title: string | null;
+  description: string | null;
+  image: string | null;
+  site_name: string | null;
+}
+
+export interface CacheStats {
+  db_size_bytes: number;
+  message_count: number;
+  channel_count: number;
+  guild_count: number;
+  bookmark_count: number;
+  pending_action_count: number;
+  deleted_log_count: number;
+  edit_log_count: number;
+}
+
+export interface LocalSearchHit {
+  message: Message;
+  channel_name: string | null;
 }
 
 export interface MessageUpdate {
@@ -601,8 +674,14 @@ export function getMessages(
   });
 }
 
-export function getCachedMessages(channelId: string): Promise<Message[] | null> {
-  return invoke<Message[] | null>("get_cached_messages", { channelId });
+export function getCachedMessages(
+  channelId: string,
+  includeDeleted = false
+): Promise<Message[] | null> {
+  return invoke<Message[] | null>("get_cached_messages", {
+    channelId,
+    includeDeleted,
+  });
 }
 
 export function prefetchChannelMessages(channelId: string): Promise<void> {
@@ -967,5 +1046,121 @@ export function updatePrivacySettings(params: {
     friendSourceAll: params.friendSourceAll ?? null,
     friendSourceMutualGuilds: params.friendSourceMutualGuilds ?? null,
     friendSourceMutualFriends: params.friendSourceMutualFriends ?? null,
+  });
+}
+
+// --- v0.3.0: SQLite Cache, FTS5 Search, Offline Queue, Persistent Logger, Bookmarks, OpenGraph & Voice Messages ---
+
+export function searchLocalMessages(
+  query: string,
+  channelId?: string | null,
+  limit = 40
+): Promise<LocalSearchHit[]> {
+  return invoke<LocalSearchHit[]>("search_local_messages", {
+    query,
+    channelId: channelId ?? null,
+    limit,
+  });
+}
+
+export function getCacheStats(): Promise<CacheStats> {
+  return invoke<CacheStats>("get_cache_stats");
+}
+
+export function recordMessageEditLog(params: {
+  messageId: string;
+  channelId: string;
+  previousContent: string;
+  newContent?: string | null;
+  editedTimestamp?: string | null;
+}): Promise<void> {
+  return invoke<void>("record_message_edit_log", {
+    messageId: params.messageId,
+    channelId: params.channelId,
+    previousContent: params.previousContent,
+    newContent: params.newContent ?? null,
+    editedTimestamp: params.editedTimestamp ?? null,
+  });
+}
+
+export function recordMessageDeleteLog(
+  messageId: string,
+  keepForLogger: boolean
+): Promise<void> {
+  return invoke<void>("record_message_delete_log", {
+    messageId,
+    keepForLogger,
+  });
+}
+
+export function getChannelMessageLogs(
+  channelId: string
+): Promise<ChannelMessageLogs> {
+  return invoke<ChannelMessageLogs>("get_channel_message_logs", { channelId });
+}
+
+export function clearMessageLogs(): Promise<void> {
+  return invoke<void>("clear_message_logs");
+}
+
+export function enqueueOfflineAction(params: {
+  actionType: string;
+  channelId: string;
+  payload: unknown;
+  tempId?: string | null;
+}): Promise<PendingAction> {
+  return invoke<PendingAction>("enqueue_offline_action", {
+    actionType: params.actionType,
+    channelId: params.channelId,
+    payloadJson: JSON.stringify(params.payload),
+    tempId: params.tempId ?? null,
+  });
+}
+
+export function listOfflineActions(): Promise<PendingAction[]> {
+  return invoke<PendingAction[]>("list_offline_actions");
+}
+
+export function removeOfflineAction(actionId: number): Promise<void> {
+  return invoke<void>("remove_offline_action", { actionId });
+}
+
+export function flushOfflineActions(
+  actionId?: number | null
+): Promise<FlushedActionResult[]> {
+  return invoke<FlushedActionResult[]>("flush_offline_actions", {
+    actionId: actionId ?? null,
+  });
+}
+
+export function upsertBookmark(entry: BookmarkEntry): Promise<BookmarkEntry> {
+  return invoke<BookmarkEntry>("upsert_bookmark", { entry });
+}
+
+export function removeBookmark(messageId: string): Promise<void> {
+  return invoke<void>("remove_bookmark", { messageId });
+}
+
+export function listBookmarks(query?: string | null): Promise<BookmarkEntry[]> {
+  return invoke<BookmarkEntry[]>("list_bookmarks", { query: query ?? null });
+}
+
+export function fetchOpengraphPreview(url: string): Promise<OpenGraphMeta> {
+  return invoke<OpenGraphMeta>("fetch_opengraph_preview", { url });
+}
+
+export function sendVoiceMessage(params: {
+  channelId: string;
+  audioBase64: string;
+  durationSecs: number;
+  waveform: number[];
+  replyToMessageId?: string | null;
+}): Promise<Message> {
+  return invoke<Message>("send_voice_message", {
+    channelId: params.channelId,
+    audioBase64: params.audioBase64,
+    durationSecs: params.durationSecs,
+    waveform: params.waveform,
+    replyToMessageId: params.replyToMessageId ?? null,
   });
 }

@@ -1,4 +1,5 @@
 import {
+  DragEvent as ReactDragEvent,
   Fragment,
   MouseEvent as ReactMouseEvent,
   ReactNode,
@@ -13,15 +14,18 @@ import {
 import type { AnimationItem } from "lottie-web";
 import {
   Attachment,
+  BookmarkEntry,
   ChannelSummary,
   CustomEmoji,
   DiscordUser,
+  EditRevision,
   GifResult,
   GuildRole,
   GuildSticker,
   Message,
   MessageEmbed,
   MessageReaction,
+  OpenGraphMeta,
   ProfileOverridesMap,
   UploadFile,
   UserSummary,
@@ -29,28 +33,36 @@ import {
   displayNameOf,
   downloadMediaFile,
   editMessage,
+  enqueueOfflineAction,
+  fetchOpengraphPreview,
   formatError,
   getCachedMessages,
   getMessages,
   getMessagesAround,
   getStickerLottie,
   handleOf,
+  searchLocalMessages,
   searchMessages,
   sendMessage,
   sendMessageWithFiles,
   sendSticker,
+  sendVoiceMessage,
   toggleReaction,
 } from "../lib/api";
 import {
   IconArrowDown,
   IconArrowUp,
+  IconBookmark,
   IconCheck,
+  IconDownload,
   IconExternalLink,
   IconFile,
   IconHash,
+  IconInbox,
   IconLock,
   IconPlay,
   IconSearch,
+  IconSplit,
   IconStar,
   IconUsers,
 } from "./Icons";
@@ -77,7 +89,9 @@ interface ChatViewProps {
   settings: ClientSettings;
   profileOverrides: ProfileOverridesMap;
   deletedMessageIds?: Record<string, boolean>;
-  editedMessageHistory?: Record<string, string[]>;
+  editedMessageHistory?: Record<string, EditRevision[]>;
+  isOffline?: boolean;
+  isSplitPane?: boolean;
   title: string;
   subtitle?: string | null;
   avatarUrl?: string | null;
@@ -116,12 +130,28 @@ interface ChatViewProps {
     canMention: boolean
   ) => void;
   onCustomizeUserLocally?: (user: UserSummary) => void;
+  onBookmarkMessage?: (entry: BookmarkEntry) => void;
+  onOpenBookmarks?: () => void;
+  onOpenInbox?: () => void;
+  onToggleSplitView?: () => void;
+  onCloseSplitPane?: () => void;
+  onRetryQueuedAction?: (actionId: number) => void;
+  onCancelQueuedAction?: (actionId: number, channelId: string, tempId: string) => void;
+  onOfflineActionQueued?: () => void;
   onNotify?: (msg: string) => void;
 }
 
 const GROUP_WINDOW_MS = 7 * 60 * 1000;
 const FRESH_SYNC_WINDOW_MS = 15_000;
+const VIRTUALIZE_THRESHOLD = 160;
+const EST_ROW_HEIGHT = 58;
 const channelLastSyncedAt = new Map<string, number>();
+const channelScrollPositions = new Map<
+  string,
+  { scrollTop: number; atBottom: boolean }
+>();
+const channelReplyTargets = new Map<string, Message>();
+const opengraphMemoryCache = new Map<string, OpenGraphMeta | null>();
 const lottieJsonCache = new Map<string, Record<string, unknown>>();
 
 /**
@@ -687,16 +717,29 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
   function handleCopy() {
     void navigator.clipboard?.writeText(code).then(() => {
       setCopied(true);
-      window.setTimeout(() => setCopied(false), 1500);
+      window.setTimeout(() => setCopied(false), 1600);
     });
   }
 
   return (
     <div className="code-block-wrap">
       <div className="code-block-bar">
-        <span className="code-block-lang">{lang || "code"}</span>
-        <button type="button" className="code-copy-btn" onClick={handleCopy}>
-          {copied ? "Copied" : "Copy"}
+        <span className="code-block-lang">{lang || "text"}</span>
+        <button
+          type="button"
+          className={
+            copied ? "code-copy-btn code-copy-btn-done" : "code-copy-btn"
+          }
+          onClick={handleCopy}
+        >
+          {copied ? (
+            <>
+              <IconCheck size={11} />
+              <span>Copied</span>
+            </>
+          ) : (
+            <span>Copy</span>
+          )}
         </button>
       </div>
       <pre className="code-block">
@@ -705,6 +748,85 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
     </div>
   );
 }
+
+/** Lazy viewport-aware OpenGraph fallback card when Discord provides no embed for a URL. */
+const OpenGraphLinkCard = memo(function OpenGraphLinkCard({
+  url,
+}: {
+  url: string;
+}) {
+  const hostRef = useRef<HTMLDivElement | null>(null);
+  const [meta, setMeta] = useState<OpenGraphMeta | null>(() =>
+    opengraphMemoryCache.has(url) ? opengraphMemoryCache.get(url) ?? null : null
+  );
+  const [fetched, setFetched] = useState(() => opengraphMemoryCache.has(url));
+
+  useEffect(() => {
+    if (fetched) return;
+    const el = hostRef.current;
+    if (!el || typeof IntersectionObserver === "undefined") return;
+    let cancelled = false;
+    const obs = new IntersectionObserver(
+      (entries) => {
+        if (!entries.some((e) => e.isIntersecting)) return;
+        obs.disconnect();
+        void fetchOpengraphPreview(url)
+          .then((res) => {
+            if (cancelled) return;
+            const useful =
+              res.title || res.description || res.image ? res : null;
+            opengraphMemoryCache.set(url, useful);
+            setMeta(useful);
+            setFetched(true);
+          })
+          .catch(() => {
+            if (!cancelled) {
+              opengraphMemoryCache.set(url, null);
+              setFetched(true);
+            }
+          });
+      },
+      { rootMargin: "120px" }
+    );
+    obs.observe(el);
+    return () => {
+      cancelled = true;
+      obs.disconnect();
+    };
+  }, [fetched, url]);
+
+  if (!fetched) {
+    return <div ref={hostRef} className="og-probe" aria-hidden="true" />;
+  }
+  if (!meta) return null;
+
+  return (
+    <a
+      className="og-card"
+      href={meta.url}
+      target="_blank"
+      rel="noopener noreferrer"
+    >
+      <div className="og-card-body">
+        {meta.site_name && (
+          <span className="og-card-site">{meta.site_name}</span>
+        )}
+        {meta.title && <strong className="og-card-title">{meta.title}</strong>}
+        {meta.description && (
+          <span className="og-card-desc">{meta.description}</span>
+        )}
+      </div>
+      {meta.image && (
+        <img
+          className="og-card-thumb"
+          src={meta.image}
+          alt=""
+          loading="lazy"
+        />
+      )}
+    </a>
+  );
+});
 
 /** Auto-playing muted inline player (plays only while visible in viewport, click to toggle controls/audio). */
 function InlineVideoPlayer({
@@ -804,12 +926,38 @@ function InlineVideoPlayer({
   );
 }
 
-/** Inline Discord voice message player with decoded base64 waveform bars and scrubber. */
-function VoiceMessagePlayer({ att }: { att: Attachment }) {
+/** Inline Discord voice message player with decoded base64 waveform bars, scrubber, and 1-click .ogg download. */
+function VoiceMessagePlayer({
+  att,
+  authorName,
+  timestampIso,
+  onDownload,
+}: {
+  att: Attachment;
+  authorName: string;
+  timestampIso: string;
+  onDownload: (url: string, filename: string) => void;
+}) {
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const [playing, setPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(att.duration_secs ?? 0);
+  const [downloaded, setDownloaded] = useState(false);
+
+  function handleDownloadVoice() {
+    const safeAuthor = authorName.replace(/[^a-zA-Z0-9_-]+/g, "-").slice(0, 24) || "user";
+    const d = new Date(timestampIso);
+    const stamp = Number.isNaN(d.getTime())
+      ? String(Date.now())
+      : `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, "0")}${String(
+          d.getDate()
+        ).padStart(2, "0")}-${String(d.getHours()).padStart(2, "0")}${String(
+          d.getMinutes()
+        ).padStart(2, "0")}`;
+    onDownload(att.url, `voice-${safeAuthor}-${stamp}.ogg`);
+    setDownloaded(true);
+    window.setTimeout(() => setDownloaded(false), 1800);
+  }
 
   const bars = useMemo(() => {
     const fallback = Array.from({ length: 32 }, (_, i) =>
@@ -914,6 +1062,19 @@ function VoiceMessagePlayer({ att }: { att: Attachment }) {
           ? formatDuration(currentTime)
           : formatDuration(duration)}
       </span>
+      <button
+        type="button"
+        className={
+          downloaded
+            ? "voice-download-btn voice-download-done"
+            : "voice-download-btn"
+        }
+        onClick={handleDownloadVoice}
+        title="Download voice message (.ogg)"
+        aria-label="Download voice message"
+      >
+        {downloaded ? <IconCheck size={13} /> : <IconDownload size={13} />}
+      </button>
     </div>
   );
 }
@@ -1415,7 +1576,9 @@ interface MessageRowProps {
   settings: ClientSettings;
   profileOverrides: ProfileOverridesMap;
   isDeletedLocally: boolean;
-  previousEdits?: string[];
+  previousEdits?: EditRevision[];
+  isKeywordHighlighted?: boolean;
+  isNoiseFiltered?: boolean;
   renderCtx: RenderLookupContext;
   favoriteGifUrls: Set<string>;
   onToggleFavoriteGif: (gif: GifResult, nextFav: boolean) => void;
@@ -1437,6 +1600,8 @@ interface MessageRowProps {
     canMention: boolean
   ) => void;
   onOpenMessageMenu: (e: ReactMouseEvent, msg: Message) => void;
+  onRetryQueuedAction?: (actionId: number) => void;
+  onCancelQueuedAction?: (actionId: number, channelId: string, tempId: string) => void;
 }
 
 const MessageRow = memo(function MessageRow({
@@ -1453,6 +1618,8 @@ const MessageRow = memo(function MessageRow({
   profileOverrides,
   isDeletedLocally,
   previousEdits,
+  isKeywordHighlighted = false,
+  isNoiseFiltered = false,
   renderCtx,
   favoriteGifUrls,
   onToggleFavoriteGif,
@@ -1469,12 +1636,17 @@ const MessageRow = memo(function MessageRow({
   onOpenUserProfile,
   onOpenUserMenu,
   onOpenMessageMenu,
+  onRetryQueuedAction,
+  onCancelQueuedAction,
 }: MessageRowProps) {
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [noiseRevealed, setNoiseRevealed] = useState(false);
   const embeds = msg.embeds ?? [];
   const reactions = msg.reactions ?? [];
   const stickers = msg.stickers ?? [];
   const localThemesOn = isPluginOn(settings, "local_profile_themes");
   const exactTimestampsOn = isPluginOn(settings, "exact_timestamps");
+  const doubleClickOn = isPluginOn(settings, "double_click_actions");
   const authorEff = resolveEffectiveUser(
     msg.author,
     profileOverrides,
@@ -1565,11 +1737,53 @@ const MessageRow = memo(function MessageRow({
     });
   }, [embeds.length, standaloneDirectMedia, trimmedContent]);
 
+  // Fallback OpenGraph preview URL when Discord provides no embed and it's not a direct media/clip link
+  const fallbackOgUrl = useMemo(() => {
+    if (
+      !declutter.showLinkPreviews ||
+      !textMedia.showLinkPreviews ||
+      embeds.length > 0 ||
+      standaloneDirectMedia ||
+      standaloneClip
+    ) {
+      return null;
+    }
+    const m = msg.content.match(/https?:\/\/[^\s<>()]+/);
+    if (!m) return null;
+    const candidate = m[0].replace(/[.,!?;:'"]+$/, "");
+    if (/cdn\.discordapp\.com\/emojis\//i.test(candidate)) return null;
+    return candidate;
+  }, [
+    declutter.showLinkPreviews,
+    textMedia.showLinkPreviews,
+    embeds.length,
+    standaloneDirectMedia,
+    standaloneClip,
+    msg.content,
+  ]);
+
+  if (isNoiseFiltered && !noiseRevealed) {
+    return (
+      <div className="msg-ignored-row msg-noise-row" data-message-id={msg.id}>
+        <span>Message collapsed by noise filter ({authorEff.displayName})</span>
+        <button
+          type="button"
+          className="discreet-link"
+          onClick={() => setNoiseRevealed(true)}
+        >
+          Show hidden message
+        </button>
+      </div>
+    );
+  }
+
   const rowClass = [
     "msg-row",
     grouped ? "msg-row-grouped" : "",
     msg.pending ? "msg-row-pending" : "",
+    msg.queuedOffline ? "msg-row-queued" : "",
     isMentioned ? "msg-row-mentioned" : "",
+    isKeywordHighlighted ? "msg-row-keyword" : "",
     isHighlighted ? "msg-row-highlight" : "",
     isDeletedLocally ? "msg-row-deleted" : "",
     !declutter.showAvatars ? "msg-row-no-avatar" : "",
@@ -1581,6 +1795,13 @@ const MessageRow = memo(function MessageRow({
     <article
       className={rowClass}
       data-message-id={msg.id}
+      onDoubleClick={(e) => {
+        if (!doubleClickOn || isEditing || msg.pending || msg.queuedOffline) return;
+        const target = e.target as HTMLElement;
+        if (target.closest("button, a, input, textarea, video, audio")) return;
+        if (isOwn) onStartEdit(msg);
+        else onReply(msg);
+      }}
       onContextMenu={(e) => {
         // Don't hijack right-click on author avatar/name which opens UserContextMenu.
         const target = e.target as HTMLElement;
@@ -1675,9 +1896,38 @@ const MessageRow = memo(function MessageRow({
                 </time>
               )}
               {isDeletedLocally && (
-                <span className="msg-deleted-badge">Deleted locally</span>
+                <span className="msg-deleted-badge">(deleted)</span>
               )}
-              {isOwn && !msg.pending && (
+              {msg.queuedOffline && (
+                <span className="msg-queued-chip">
+                  <span>Queued (Offline)</span>
+                  {msg.queuedActionId !== undefined && onRetryQueuedAction && (
+                    <button
+                      type="button"
+                      className="msg-queued-btn"
+                      onClick={() => onRetryQueuedAction(msg.queuedActionId!)}
+                    >
+                      Retry
+                    </button>
+                  )}
+                  {msg.queuedActionId !== undefined && onCancelQueuedAction && (
+                    <button
+                      type="button"
+                      className="msg-queued-btn msg-queued-btn-cancel"
+                      onClick={() =>
+                        onCancelQueuedAction(
+                          msg.queuedActionId!,
+                          msg.channel_id,
+                          msg.id
+                        )
+                      }
+                    >
+                      Cancel
+                    </button>
+                  )}
+                </span>
+              )}
+              {isOwn && !msg.pending && !msg.queuedOffline && (
                 <span
                   className="msg-delivered-check"
                   title="Delivered to Discord"
@@ -1736,9 +1986,19 @@ const MessageRow = memo(function MessageRow({
                 !standaloneDirectMedia && (
                   <div className="msg-text">
                     {renderMessageContent(msg.content, renderCtx)}
-                    {msg.edited_timestamp && (
-                      <span className="msg-edited">(edited)</span>
-                    )}
+                    {msg.edited_timestamp &&
+                      (previousEdits && previousEdits.length > 0 ? (
+                        <button
+                          type="button"
+                          className="msg-edited-toggle"
+                          onClick={() => setHistoryOpen((p) => !p)}
+                          title="Click to inspect previous edit revisions"
+                        >
+                          (edited · history {previousEdits.length})
+                        </button>
+                      ) : (
+                        <span className="msg-edited">(edited)</span>
+                      ))}
                     {grouped && msg.pending && (
                       <span className="msg-edited">Sending…</span>
                     )}
@@ -1835,7 +2095,15 @@ const MessageRow = memo(function MessageRow({
                 <div className="msg-attachments">
                   {msg.attachments.map((att) => {
                     if (isVoiceAttachment(msg, att)) {
-                      return <VoiceMessagePlayer key={att.id} att={att} />;
+                      return (
+                        <VoiceMessagePlayer
+                          key={att.id}
+                          att={att}
+                          authorName={authorEff.displayName}
+                          timestampIso={msg.timestamp}
+                          onDownload={onDownloadFile}
+                        />
+                      );
                     }
                     if (isImageAttachment(att)) {
                       const isGifAtt =
@@ -1952,16 +2220,24 @@ const MessageRow = memo(function MessageRow({
                 </div>
               )}
 
-              {previousEdits && previousEdits.length > 0 && (
+              {historyOpen && previousEdits && previousEdits.length > 0 && (
                 <div className="msg-edit-history">
-                  {previousEdits.map((prevText, idx) => (
+                  {previousEdits.map((rev, idx) => (
                     <div key={idx} className="msg-edit-prev">
-                      <span className="msg-edit-prev-tag">Before edit:</span>{" "}
-                      <span>{prevText}</span>
+                      <span className="msg-edit-prev-tag">
+                        {new Date(rev.edited_at * 1000).toLocaleTimeString([], {
+                          hour: "2-digit",
+                          minute: "2-digit",
+                        })}
+                        :
+                      </span>{" "}
+                      <span>{rev.content}</span>
                     </div>
                   ))}
                 </div>
               )}
+
+              {fallbackOgUrl && <OpenGraphLinkCard url={fallbackOgUrl} />}
 
               {declutter.showEmbeds && visibleEmbeds.length > 0 && (
                 <div className="msg-embeds">
@@ -2098,6 +2374,8 @@ export function ChatView({
   profileOverrides,
   deletedMessageIds = {},
   editedMessageHistory = {},
+  isOffline = false,
+  isSplitPane = false,
   title,
   subtitle,
   avatarUrl,
@@ -2131,6 +2409,14 @@ export function ChatView({
   onOpenUserProfile,
   onOpenUserMenu,
   onCustomizeUserLocally,
+  onBookmarkMessage,
+  onOpenBookmarks,
+  onOpenInbox,
+  onToggleSplitView,
+  onCloseSplitPane,
+  onRetryQueuedAction,
+  onCancelQueuedAction,
+  onOfflineActionQueued,
   onNotify,
 }: ChatViewProps) {
   const [loading, setLoading] = useState(!hasCachedChannel && !isLocked);
@@ -2162,6 +2448,14 @@ export function ChatView({
     index: number;
   } | null>(null);
   const [downloadToast, setDownloadToast] = useState<string | null>(null);
+  const [dragOverFiles, setDragOverFiles] = useState(false);
+  const [droppedFiles, setDroppedFiles] = useState<File[] | null>(null);
+  const [virtualStart, setVirtualStart] = useState(0);
+  const [bookmarkPrompt, setBookmarkPrompt] = useState<{
+    msg: Message;
+    note: string;
+    tag: string;
+  } | null>(null);
   const [msgMenu, setMsgMenu] = useState<{
     x: number;
     y: number;
@@ -2204,6 +2498,7 @@ export function ChatView({
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const stickToBottomRef = useRef(true);
   const pendingScrollAdjustRef = useRef<number | null>(null);
+  const pendingRestoreScrollRef = useRef<number | null>(null);
   const loadedChannelRef = useRef<string | null>(null);
 
   const mentionCandidates = useMemo(() => {
@@ -2349,11 +2644,16 @@ export function ChatView({
 
   useEffect(() => {
     loadedChannelRef.current = channelId;
-    setReplyingTo(null);
+    const savedReply = channelReplyTargets.get(channelId) ?? null;
+    setReplyingTo(savedReply);
     setEditingId(null);
     setConfirmDeleteId(null);
     setSendError(null);
-    setScrolledUp(false);
+    const savedScroll = channelScrollPositions.get(channelId);
+    stickToBottomRef.current = savedScroll ? savedScroll.atBottom : true;
+    pendingRestoreScrollRef.current =
+      savedScroll && !savedScroll.atBottom ? savedScroll.scrollTop : null;
+    setScrolledUp(savedScroll ? !savedScroll.atBottom : false);
     setSearchOpen(false);
     setSearchQuery("");
     setSearchResults([]);
@@ -2366,6 +2666,15 @@ export function ChatView({
     void syncChannel(channelId, hasCachedChannel);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [channelId, isLocked]);
+
+  // Persist active reply target per channel so switching tabs/channels never loses context.
+  useEffect(() => {
+    if (replyingTo) {
+      channelReplyTargets.set(channelId, replyingTo);
+    } else {
+      channelReplyTargets.delete(channelId);
+    }
+  }, [channelId, replyingTo]);
 
   // Ctrl+F / Cmd+F shortcut opens in-channel message search.
   useEffect(() => {
@@ -2405,23 +2714,27 @@ export function ChatView({
     setSearchResults(localMatches);
 
     let cancelled = false;
+    // Instant SQLite FTS5 search (<2ms) across all cached history in this channel!
+    void searchLocalMessages(q, channelId, 30)
+      .then((ftsHits) => {
+        if (cancelled || ftsHits.length === 0) return;
+        const ftsMsgs = ftsHits.map((h) => h.message);
+        setSearchResults(ftsMsgs);
+        setSearchNote("Instant SQLite FTS5 index");
+      })
+      .catch(() => {});
+
     const timer = window.setTimeout(() => {
       setSearchLoading(true);
-      setSearchNote(null);
       void searchMessages(guildId, channelId, q)
         .then((remote) => {
           if (cancelled) return;
           if (remote.length > 0) {
             setSearchResults(remote);
-          } else if (localMatches.length > 0) {
-            setSearchNote("Showing matches from loaded history");
+            setSearchNote(null);
           }
         })
-        .catch(() => {
-          if (!cancelled) {
-            setSearchNote("Showing matches from loaded history");
-          }
-        })
+        .catch(() => {})
         .finally(() => {
           if (!cancelled) setSearchLoading(false);
         });
@@ -2437,8 +2750,10 @@ export function ChatView({
     const el = listRef.current;
     if (!el) return;
     stickToBottomRef.current = false;
-    el.scrollTo({ top: 0, behavior: "smooth" });
-    if (hasMore && !loadingOlder && !loading && messages.length > 0) {
+    pendingRestoreScrollRef.current = null;
+    if (el.scrollTop > 40) {
+      el.scrollTo({ top: 0, behavior: "smooth" });
+    } else if (hasMore && !loadingOlder && !loading && messages.length > 0) {
       onNotify?.("Loading older messages…");
       void handleLoadOlder();
     } else if (!hasMore) {
@@ -2511,6 +2826,9 @@ export function ChatView({
 
     if (stickToBottomRef.current) {
       el.scrollTop = el.scrollHeight;
+    } else if (pendingRestoreScrollRef.current !== null && messages.length > 0) {
+      el.scrollTop = pendingRestoreScrollRef.current;
+      pendingRestoreScrollRef.current = null;
     }
   }, [messages, channelId]);
 
@@ -2518,8 +2836,20 @@ export function ChatView({
     const el = listRef.current;
     if (!el) return;
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    stickToBottomRef.current = distanceFromBottom < 80;
+    const atBottom = distanceFromBottom < 80;
+    stickToBottomRef.current = atBottom;
     setScrolledUp(distanceFromBottom > 240);
+    channelScrollPositions.set(channelId, {
+      scrollTop: el.scrollTop,
+      atBottom,
+    });
+
+    if (messages.length > VIRTUALIZE_THRESHOLD) {
+      const approxIdx = Math.max(0, Math.floor(el.scrollTop / EST_ROW_HEIGHT) - 24);
+      setVirtualStart((prev) => (Math.abs(prev - approxIdx) > 10 ? approxIdx : prev));
+    } else if (virtualStart !== 0) {
+      setVirtualStart(0);
+    }
 
     if (
       el.scrollTop < 40 &&
@@ -2599,6 +2929,32 @@ export function ChatView({
 
       stickToBottomRef.current = true;
       setReplyingTo(null);
+      const offlineQueueOn = isPluginOn(settings, "offline_action_queue");
+      if (isOffline && offlineQueueOn && files.length === 0) {
+        try {
+          const action = await enqueueOfflineAction({
+            actionType: "send_message",
+            channelId,
+            payload: { content, replyToMessageId: replyId },
+            tempId,
+          });
+          onUpsertMessage({
+            ...optimistic,
+            pending: false,
+            queuedOffline: true,
+            queuedActionId: action.id,
+          });
+          onOfflineActionQueued?.();
+          onNotify?.("Offline: message queued to send automatically on reconnect");
+          setSending(false);
+          return true;
+        } catch (qErr) {
+          setSendError(formatError(qErr));
+          setSending(false);
+          return false;
+        }
+      }
+
       onUpsertMessage(optimistic);
 
       try {
@@ -2609,9 +2965,35 @@ export function ChatView({
         onReplaceOptimistic(tempId, sent);
         return true;
       } catch (err) {
+        const errMsg = formatError(err);
+        if (
+          offlineQueueOn &&
+          files.length === 0 &&
+          /reach discord|timed out|offline|network/i.test(errMsg)
+        ) {
+          try {
+            const action = await enqueueOfflineAction({
+              actionType: "send_message",
+              channelId,
+              payload: { content, replyToMessageId: replyId },
+              tempId,
+            });
+            onUpsertMessage({
+              ...optimistic,
+              pending: false,
+              queuedOffline: true,
+              queuedActionId: action.id,
+            });
+            onOfflineActionQueued?.();
+            onNotify?.("Connection lost — queued message for auto-retry");
+            return true;
+          } catch {
+            // Fall through to error banner
+          }
+        }
         onRemoveMessage(channelId, tempId);
         if (replyTarget) setReplyingTo(replyTarget);
-        setSendError(formatError(err));
+        setSendError(errMsg);
         return false;
       } finally {
         setSending(false);
@@ -2621,6 +3003,74 @@ export function ChatView({
       channelId,
       currentUser,
       guildId,
+      isOffline,
+      onNotify,
+      onOfflineActionQueued,
+      onRemoveMessage,
+      onReplaceOptimistic,
+      onUpsertMessage,
+      replyingTo,
+      sending,
+      settings,
+    ]
+  );
+
+  const handleSendVoice = useCallback(
+    async (audioBase64: string, durationSecs: number, waveform: number[]) => {
+      if (sending) return;
+      setSending(true);
+      setSendError(null);
+      const replyTarget = replyingTo;
+      const replyId = replyTarget?.id ?? null;
+      const tempId = `optimistic-voice-${Date.now()}`;
+      stickToBottomRef.current = true;
+      setReplyingTo(null);
+      onUpsertMessage({
+        id: tempId,
+        channel_id: channelId,
+        guild_id: guildId,
+        author: {
+          id: currentUser.id,
+          username: currentUser.username,
+          global_name: currentUser.global_name,
+          discriminator: currentUser.discriminator,
+          avatar_url: currentUser.avatar_url,
+        },
+        content: `Sending voice message (${formatDuration(durationSecs)})…`,
+        timestamp: new Date().toISOString(),
+        edited_timestamp: null,
+        flags: 8192,
+        attachments: [],
+        embeds: [],
+        reactions: [],
+        stickers: [],
+        referenced_message: null,
+        pending: true,
+      });
+
+      try {
+        const sent = await sendVoiceMessage({
+          channelId,
+          audioBase64,
+          durationSecs,
+          waveform,
+          replyToMessageId: replyId,
+        });
+        onReplaceOptimistic(tempId, sent);
+        onNotify?.("Voice message sent");
+      } catch (err) {
+        onRemoveMessage(channelId, tempId);
+        if (replyTarget) setReplyingTo(replyTarget);
+        setSendError(formatError(err));
+      } finally {
+        setSending(false);
+      }
+    },
+    [
+      channelId,
+      currentUser,
+      guildId,
+      onNotify,
       onRemoveMessage,
       onReplaceOptimistic,
       onUpsertMessage,
@@ -2628,6 +3078,17 @@ export function ChatView({
       sending,
     ]
   );
+
+  const handleEditLastMessage = useCallback(() => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i];
+      if (m.author.id === currentUser.id && !m.pending && !m.queuedOffline && m.content) {
+        setEditingId(m.id);
+        setEditDraft(m.content);
+        return;
+      }
+    }
+  }, [messages, currentUser.id]);
 
   const handleSendSticker = useCallback(
     async (sticker: GuildSticker) => {
@@ -2763,12 +3224,91 @@ export function ChatView({
     return "Several people are typing…";
   }, [typingNames]);
 
+  function handleDragOverPane(e: ReactDragEvent<HTMLElement>) {
+    if (isLocked) return;
+    if (e.dataTransfer.types.includes("Files")) {
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "copy";
+      if (!dragOverFiles) setDragOverFiles(true);
+    }
+  }
+
+  function handleDragLeavePane(e: ReactDragEvent<HTMLElement>) {
+    if (e.currentTarget === e.target) {
+      setDragOverFiles(false);
+    }
+  }
+
+  function handleDropPane(e: ReactDragEvent<HTMLElement>) {
+    setDragOverFiles(false);
+    if (isLocked) return;
+    const files = Array.from(e.dataTransfer.files ?? []);
+    if (files.length > 0) {
+      e.preventDefault();
+      setDroppedFiles(files);
+    }
+  }
+
+  // Virtualized windowing kicks in for long timelines (>160 messages) to stay locked at 60fps.
+  const isVirtualized = messages.length > VIRTUALIZE_THRESHOLD;
+  const visibleSliceStart = isVirtualized
+    ? Math.max(0, Math.min(virtualStart, messages.length - 110))
+    : 0;
+  const visibleSliceEnd = isVirtualized
+    ? Math.min(messages.length, visibleSliceStart + 130)
+    : messages.length;
+  const topSpacerPx = isVirtualized ? visibleSliceStart * EST_ROW_HEIGHT : 0;
+  const bottomSpacerPx = isVirtualized
+    ? Math.max(0, (messages.length - visibleSliceEnd) * EST_ROW_HEIGHT)
+    : 0;
+  const renderedMessages = isVirtualized
+    ? messages.slice(visibleSliceStart, visibleSliceEnd)
+    : messages;
+
+  const filtersEnabled = isPluginOn(settings, "keyword_highlights");
+  const highlightWords = useMemo(
+    () =>
+      filtersEnabled
+        ? settings.chatFilters.highlightKeywords
+            .map((w) => w.trim().toLowerCase())
+            .filter(Boolean)
+        : [],
+    [filtersEnabled, settings.chatFilters.highlightKeywords]
+  );
+  const muteWords = useMemo(
+    () =>
+      filtersEnabled
+        ? settings.chatFilters.mutePatterns
+            .map((w) => w.trim().toLowerCase())
+            .filter(Boolean)
+        : [],
+    [filtersEnabled, settings.chatFilters.mutePatterns]
+  );
+
   return (
     <section
-      className="main-pane chat-pane"
+      className={
+        isSplitPane
+          ? "main-pane chat-pane chat-pane-split"
+          : "main-pane chat-pane"
+      }
       data-edit-zone="chat-surface"
       aria-label={title}
+      onDragOver={handleDragOverPane}
+      onDragLeave={handleDragLeavePane}
+      onDrop={handleDropPane}
     >
+      {dragOverFiles && (
+        <div className="chat-drop-overlay" aria-hidden="true">
+          <div className="chat-drop-card">
+            <IconFile size={24} />
+            <strong>
+              Drop files to upload to {isChannelHash ? `#${title}` : title}
+            </strong>
+            <span>Oversized images (&gt;10 MB) auto-compress cleanly</span>
+          </div>
+        </div>
+      )}
       <header className="pane-header chat-header" data-edit-zone="chat-header">
         <div className="chat-header-title">
           {avatarUrl ? (
@@ -2843,6 +3383,46 @@ export function ChatView({
                 <IconSearch size={13} />
                 <span>Search</span>
               </button>
+              {onToggleSplitView && !isSplitPane && (
+                <button
+                  type="button"
+                  className="header-action-btn"
+                  onClick={onToggleSplitView}
+                  title="Split-View: open a second chat side-by-side (or Shift+Click any channel/DM)"
+                >
+                  <IconSplit size={13} />
+                </button>
+              )}
+              {onOpenBookmarks && !isSplitPane && (
+                <button
+                  type="button"
+                  className="header-action-btn"
+                  onClick={onOpenBookmarks}
+                  title="Bookmarks Drawer (Ctrl+B)"
+                >
+                  <IconBookmark size={13} />
+                </button>
+              )}
+              {onOpenInbox && !isSplitPane && (
+                <button
+                  type="button"
+                  className="header-action-btn"
+                  onClick={onOpenInbox}
+                  title="Fast Inbox (Ctrl+I)"
+                >
+                  <IconInbox size={13} />
+                </button>
+              )}
+              {isSplitPane && onCloseSplitPane && (
+                <button
+                  type="button"
+                  className="header-action-btn"
+                  onClick={onCloseSplitPane}
+                  title="Close Split-View pane"
+                >
+                  &times; Close Split
+                </button>
+              )}
             </>
           )}
         </div>
@@ -3073,7 +3653,15 @@ export function ChatView({
                     </div>
                   )}
 
-                  {messages.map((msg, index) => {
+                  {topSpacerPx > 0 && (
+                    <div
+                      style={{ height: topSpacerPx, flexShrink: 0 }}
+                      aria-hidden="true"
+                    />
+                  )}
+
+                  {renderedMessages.map((msg, localIdx) => {
+                    const index = visibleSliceStart + localIdx;
                     if (ignoredUserIds?.has(msg.author.id)) {
                       return (
                         <div
@@ -3094,6 +3682,19 @@ export function ChatView({
                       msg.content.includes(`<@!${currentUser.id}>`) ||
                       /\B@(?:everyone|here)\b/.test(msg.content);
 
+                    const lowerContent =
+                      highlightWords.length > 0 || muteWords.length > 0
+                        ? msg.content.toLowerCase()
+                        : "";
+                    const isKeywordHit =
+                      highlightWords.length > 0 &&
+                      msg.author.id !== currentUser.id &&
+                      highlightWords.some((w) => lowerContent.includes(w));
+                    const isNoiseHit =
+                      muteWords.length > 0 &&
+                      msg.author.id !== currentUser.id &&
+                      muteWords.some((w) => lowerContent.includes(w));
+
                     return (
                       <MessageRow
                         key={msg.id}
@@ -3113,6 +3714,8 @@ export function ChatView({
                         profileOverrides={profileOverrides}
                         isDeletedLocally={Boolean(deletedMessageIds[msg.id])}
                         previousEdits={editedMessageHistory[msg.id]}
+                        isKeywordHighlighted={isKeywordHit}
+                        isNoiseFiltered={isNoiseHit}
                         renderCtx={renderCtx}
                         favoriteGifUrls={favoriteGifUrls}
                         onToggleFavoriteGif={onToggleFavoriteGif}
@@ -3129,9 +3732,18 @@ export function ChatView({
                         onOpenUserProfile={onOpenUserProfile}
                         onOpenUserMenu={onOpenUserMenu}
                         onOpenMessageMenu={handleOpenMessageMenu}
+                        onRetryQueuedAction={onRetryQueuedAction}
+                        onCancelQueuedAction={onCancelQueuedAction}
                       />
                     );
                   })}
+
+                  {bottomSpacerPx > 0 && (
+                    <div
+                      style={{ height: bottomSpacerPx, flexShrink: 0 }}
+                      aria-hidden="true"
+                    />
+                  )}
                 </div>
               )}
             </div>
@@ -3188,6 +3800,10 @@ export function ChatView({
             onToggleFavoriteGif={onToggleFavoriteGif}
             onSend={handleSend}
             onSendSticker={handleSendSticker}
+            onSendVoiceMessage={handleSendVoice}
+            onEditLastMessage={handleEditLastMessage}
+            droppedFiles={droppedFiles}
+            onDroppedFilesConsumed={() => setDroppedFiles(null)}
             onNotify={onNotify}
           />
         </>
@@ -3212,6 +3828,19 @@ export function ChatView({
           >
             Reply
           </button>
+          {onBookmarkMessage && !msgMenu.msg.pending && (
+            <button
+              type="button"
+              role="menuitem"
+              className="ctx-item"
+              onClick={() => {
+                setBookmarkPrompt({ msg: msgMenu.msg, note: "", tag: "" });
+                setMsgMenu(null);
+              }}
+            >
+              Bookmark Message
+            </button>
+          )}
           {msgMenu.msg.content && (
             <button
               type="button"
@@ -3304,6 +3933,98 @@ export function ChatView({
               </button>
             </>
           )}
+        </div>
+      )}
+
+      {bookmarkPrompt && onBookmarkMessage && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Bookmark Message"
+          onClick={() => setBookmarkPrompt(null)}
+        >
+          <form
+            className="modal-sheet modal-sheet-sm"
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={(e) => {
+              e.preventDefault();
+              onBookmarkMessage({
+                message_id: bookmarkPrompt.msg.id,
+                channel_id: bookmarkPrompt.msg.channel_id,
+                guild_id: bookmarkPrompt.msg.guild_id,
+                channel_name: isChannelHash ? `#${title}` : title,
+                author_name: displayNameOf(bookmarkPrompt.msg.author),
+                author_avatar: bookmarkPrompt.msg.author.avatar_url,
+                content: bookmarkPrompt.msg.content,
+                timestamp: bookmarkPrompt.msg.timestamp,
+                note: bookmarkPrompt.note.trim(),
+                tag: bookmarkPrompt.tag.trim(),
+                created_at: Math.floor(Date.now() / 1000),
+              });
+              setBookmarkPrompt(null);
+            }}
+          >
+            <header className="modal-header">
+              <div>
+                <h2 className="panel-title">Save Bookmark</h2>
+                <p className="panel-desc">
+                  Saved locally in SQLite — open anytime with Ctrl+B.
+                </p>
+              </div>
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={() => setBookmarkPrompt(null)}
+              >
+                &times;
+              </button>
+            </header>
+            <div className="settings-field">
+              <label className="field-label" htmlFor="bm-tag">
+                Tag (optional)
+              </label>
+              <input
+                id="bm-tag"
+                type="text"
+                className="text-input"
+                maxLength={24}
+                value={bookmarkPrompt.tag}
+                onChange={(e) =>
+                  setBookmarkPrompt((p) => (p ? { ...p, tag: e.target.value } : null))
+                }
+                placeholder="e.g. dev, quotes, links"
+                autoFocus
+              />
+            </div>
+            <div className="settings-field">
+              <label className="field-label" htmlFor="bm-note">
+                Short Note (optional)
+              </label>
+              <input
+                id="bm-note"
+                type="text"
+                className="text-input"
+                value={bookmarkPrompt.note}
+                onChange={(e) =>
+                  setBookmarkPrompt((p) => (p ? { ...p, note: e.target.value } : null))
+                }
+                placeholder="Why did you save this?"
+              />
+            </div>
+            <footer className="modal-footer">
+              <button
+                type="button"
+                className="btn-subtle"
+                onClick={() => setBookmarkPrompt(null)}
+              >
+                Cancel
+              </button>
+              <button type="submit" className="btn-cta btn-cta-sm">
+                Save Bookmark
+              </button>
+            </footer>
+          </form>
         </div>
       )}
 

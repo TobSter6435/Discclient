@@ -77,6 +77,7 @@ interface SidebarProps {
   onQuickStatusChange: (status: string, customText: string) => void;
   onOpenQuickSwitcher: () => void;
   onSelectChannel: (channelId: string, openInNewTab?: boolean) => void;
+  onOpenChannelSplit?: (channelId: string) => void;
   onSelectGuild: (guildId: string, openInNewTab?: boolean) => void;
   onToggleShowHidden: () => void;
   onToggleFavoriteGuild: (guildId: string) => void;
@@ -129,6 +130,7 @@ export const Sidebar = memo(function Sidebar({
   onQuickStatusChange,
   onOpenQuickSwitcher,
   onSelectChannel,
+  onOpenChannelSplit,
   onSelectGuild,
   onToggleShowHidden,
   onToggleFavoriteGuild,
@@ -172,7 +174,7 @@ export const Sidebar = memo(function Sidebar({
     hoverPrefetchTimerRef.current = window.setTimeout(() => {
       hoverPrefetchTimerRef.current = null;
       void prefetchChannelMessages(channelId).catch(() => {});
-    }, 95);
+    }, 50);
   }
 
   function cancelPrefetch() {
@@ -323,7 +325,14 @@ export const Sidebar = memo(function Sidebar({
           ]
             .filter(Boolean)
             .join(" ")}
-          onClick={(e) => onSelectChannel(dm.id, e.ctrlKey || e.metaKey)}
+          onClick={(e) => {
+            if (e.shiftKey && onOpenChannelSplit) {
+              e.preventDefault();
+              onOpenChannelSplit(dm.id);
+              return;
+            }
+            onSelectChannel(dm.id, e.ctrlKey || e.metaKey);
+          }}
           onMouseEnter={() => schedulePrefetch(dm.id)}
           onMouseLeave={cancelPrefetch}
           onAuxClick={(e) => {
@@ -469,7 +478,14 @@ export const Sidebar = memo(function Sidebar({
           ]
             .filter(Boolean)
             .join(" ")}
-          onClick={(e) => onSelectChannel(channel.id, e.ctrlKey || e.metaKey)}
+          onClick={(e) => {
+            if (e.shiftKey && !locked && onOpenChannelSplit) {
+              e.preventDefault();
+              onOpenChannelSplit(channel.id);
+              return;
+            }
+            onSelectChannel(channel.id, e.ctrlKey || e.metaKey);
+          }}
           onMouseEnter={() => {
             if (!locked) schedulePrefetch(channel.id);
           }}

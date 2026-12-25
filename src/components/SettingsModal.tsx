@@ -8,15 +8,18 @@ import {
 import {
   AccountDetails,
   AuthSessionInfo,
+  CacheStats,
   DiscordUser,
   LocalProfileOverride,
   ProfileOverridesMap,
   UserConnection,
   clearLocalCaches,
+  clearMessageLogs,
   displayNameOf,
   formatError,
   getAccountDetails,
   getAuthSessions,
+  getCacheStats,
   getUserConnections,
   handleOf,
   revokeAuthSession,
@@ -49,6 +52,7 @@ import {
   IconSettings,
   IconShield,
   IconSliders,
+  IconTerminal,
   IconUserCog,
   IconUsers,
 } from "./Icons";
@@ -249,6 +253,35 @@ export function SettingsModal({
 
   // Advanced state
   const [clearingCache, setClearingCache] = useState(false);
+  const [clearingLogs, setClearingLogs] = useState(false);
+  const [cacheStats, setCacheStats] = useState<CacheStats | null>(null);
+
+  useEffect(() => {
+    if (tab !== "advanced") return;
+    let cancelled = false;
+    void getCacheStats()
+      .then((st) => {
+        if (!cancelled) setCacheStats(st);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [tab]);
+
+  async function handleClearMessageLogs() {
+    if (clearingLogs) return;
+    setClearingLogs(true);
+    try {
+      await clearMessageLogs();
+      onNotify("Cleared all persisted message edit & delete logs");
+      void getCacheStats().then(setCacheStats).catch(() => {});
+    } catch (err) {
+      onNotify(formatError(err));
+    } finally {
+      setClearingLogs(false);
+    }
+  }
 
   useEffect(() => {
     setTab(initialTab);
@@ -408,7 +441,8 @@ export function SettingsModal({
     setClearingCache(true);
     try {
       await clearLocalCaches();
-      onNotify("Cleared local startup & GIF caches");
+      onNotify("Cleared SQLite message cache & in-memory caches");
+      void getCacheStats().then(setCacheStats).catch(() => {});
     } catch (err) {
       onNotify(formatError(err));
     } finally {
@@ -865,10 +899,85 @@ export function SettingsModal({
                           <p className="plugin-card-desc">
                             {plugin.description}
                           </p>
+                          {plugin.id === "message_logger" && (
+                            <div className="plugin-card-foot">
+                              <button
+                                type="button"
+                                className="btn-subtle btn-compact"
+                                disabled={clearingLogs}
+                                onClick={() => void handleClearMessageLogs()}
+                              >
+                                {clearingLogs
+                                  ? "Clearing…"
+                                  : "Clear Message Logs"}
+                              </button>
+                            </div>
+                          )}
                         </div>
                       );
                     })}
                   </div>
+
+                  {isPluginOn(settings, "keyword_highlights") && (
+                    <section className="settings-card">
+                      <h3 className="settings-card-title">
+                        Keyword Highlights &amp; Noise Filters
+                      </h3>
+                      <p className="settings-card-desc">
+                        Comma-separated words or phrases evaluated locally in every chat.
+                      </p>
+                      <div className="settings-two-col">
+                        <div className="settings-field">
+                          <label className="field-label" htmlFor="filter-hl">
+                            Highlight Keywords
+                          </label>
+                          <input
+                            id="filter-hl"
+                            type="text"
+                            className="text-input"
+                            value={settings.chatFilters.highlightKeywords.join(", ")}
+                            onChange={(e) =>
+                              onChangeSettings({
+                                ...settings,
+                                chatFilters: {
+                                  ...settings.chatFilters,
+                                  highlightKeywords: e.target.value
+                                    .split(",")
+                                    .map((s) => s.trim())
+                                    .filter(Boolean),
+                                },
+                              })
+                            }
+                            placeholder="urgent, deploy, giveaway"
+                          />
+                        </div>
+                        <div className="settings-field">
+                          <label className="field-label" htmlFor="filter-mute">
+                            Noise / Collapse Patterns
+                          </label>
+                          <input
+                            id="filter-mute"
+                            type="text"
+                            className="text-input"
+                            value={settings.chatFilters.mutePatterns.join(", ")}
+                            onChange={(e) =>
+                              onChangeSettings({
+                                ...settings,
+                                chatFilters: {
+                                  ...settings.chatFilters,
+                                  mutePatterns: e.target.value
+                                    .split(",")
+                                    .map((s) => s.trim())
+                                    .filter(Boolean),
+                                },
+                              })
+                            }
+                            placeholder="free nitro, spam bot phrase"
+                          />
+                        </div>
+                      </div>
+                    </section>
+                  )}
                 </div>
               )}
 
@@ -1234,6 +1343,20 @@ export function SettingsModal({
                         })
                       }
                     />
+                    <SettingsSwitch
+                      label="Auto-Compress Oversized Images (>10 MB)"
+                      description="Automatically downscales large screenshots/images to WebP under Discord's non-Nitro upload limit."
+                      checked={settings.textMedia.autoCompressImages}
+                      onChange={(autoCompressImages) =>
+                        onChangeSettings({
+                          ...settings,
+                          textMedia: {
+                            ...settings.textMedia,
+                            autoCompressImages,
+                          },
+                        })
+                      }
+                    />
                   </section>
                 </div>
               )}
@@ -1477,12 +1600,49 @@ export function SettingsModal({
                         togglePlugin("performance_hud", enabled)
                       }
                     />
+                  </section>
 
-                    <div className="settings-list-row" style={{ marginTop: 12 }}>
+                  {/* SQLite Cache Stats & Maintenance */}
+                  <section className="settings-card">
+                    <div className="settings-card-header">
+                      <h3 className="settings-card-title">
+                        Embedded SQLite Cache (FTS5 + WAL)
+                      </h3>
+                      {cacheStats && (
+                        <span className="scope-badge scope-badge-local">
+                          {(cacheStats.db_size_bytes / 1024).toFixed(1)} KB
+                        </span>
+                      )}
+                    </div>
+
+                    {cacheStats && (
+                      <div className="cache-stats-grid">
+                        <div className="cache-stat-box">
+                          <strong>{cacheStats.message_count.toLocaleString()}</strong>
+                          <span>Cached Messages</span>
+                        </div>
+                        <div className="cache-stat-box">
+                          <strong>{cacheStats.channel_count.toLocaleString()}</strong>
+                          <span>Channels &amp; DMs</span>
+                        </div>
+                        <div className="cache-stat-box">
+                          <strong>{cacheStats.bookmark_count.toLocaleString()}</strong>
+                          <span>Bookmarks</span>
+                        </div>
+                        <div className="cache-stat-box">
+                          <strong>
+                            {cacheStats.deleted_log_count + cacheStats.edit_log_count}
+                          </strong>
+                          <span>Logged Revisions</span>
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="settings-list-row">
                       <div className="settings-list-meta">
                         <strong>Clear Local Cache</strong>
                         <span>
-                          Deletes cached startup snapshots and in-memory GIF/message caches without signing you out.
+                          Clears cached SQLite messages, OpenGraph previews, and in-memory caches without signing you out or erasing bookmarks.
                         </span>
                       </div>
                       <button
@@ -1493,6 +1653,58 @@ export function SettingsModal({
                       >
                         {clearingCache ? "Clearing…" : "Clear Local Cache"}
                       </button>
+                    </div>
+                  </section>
+
+                  {/* Opt-In Developer Terminal CLI */}
+                  <section className="settings-card">
+                    <div className="settings-card-header">
+                      <h3 className="settings-card-title sidebar-heading-with-icon">
+                        <IconTerminal size={15} />
+                        <span>Developer CLI / Terminal Commands</span>
+                      </h3>
+                      <span className="scope-badge scope-badge-synced">
+                        Local IPC (0600) + Headless
+                      </span>
+                    </div>
+
+                    <SettingsSwitch
+                      label="Enable Developer Terminal CLI"
+                      description="Off by default. Lets you send messages, set status, and query cached channels straight from your terminal with built-in rate limiting."
+                      checked={settings.advanced.developerCliEnabled}
+                      onChange={(developerCliEnabled) =>
+                        onChangeSettings({
+                          ...settings,
+                          advanced: {
+                            ...settings.advanced,
+                            developerCliEnabled,
+                          },
+                        })
+                      }
+                    />
+
+                    <div className="cli-cheatsheet">
+                      {[
+                        'discclient send #dev-logs "Build succeeded"',
+                        'echo "deploy ok" | discclient send #dev-logs -',
+                        'discclient send @username "Check this" --file ./log.txt',
+                        'discclient status dnd "Deep work"',
+                        "discclient channels dev --json",
+                      ].map((cmd) => (
+                        <div className="cli-cmd-row" key={cmd}>
+                          <code>{cmd}</code>
+                          <button
+                            type="button"
+                            className="code-copy-btn"
+                            onClick={() => {
+                              void navigator.clipboard?.writeText(cmd);
+                              onNotify("Copied CLI command");
+                            }}
+                          >
+                            Copy
+                          </button>
+                        </div>
+                      ))}
                     </div>
                   </section>
                 </div>

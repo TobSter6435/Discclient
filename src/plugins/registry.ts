@@ -17,6 +17,9 @@ export type PluginId =
   | "silent_typing"
   | "clean_urls"
   | "message_logger"
+  | "offline_action_queue"
+  | "double_click_actions"
+  | "keyword_highlights"
   | "local_profile_themes"
   | "exact_timestamps"
   | "quick_id_copy"
@@ -52,9 +55,33 @@ export const BUILTIN_PLUGINS: ReadonlyArray<PluginDefinition> = [
   },
   {
     id: "message_logger",
-    name: "Local Message Edit & Delete Logger",
+    name: "Persistent Message Edit & Delete Logger",
     description:
-      "Keeps deleted messages and previous edit revisions visible locally during your session with a subtle indicator.",
+      "Stores deleted messages and edit revision history in SQLite across restarts with inline history toggles.",
+    category: "Chat",
+    defaultEnabled: false,
+  },
+  {
+    id: "offline_action_queue",
+    name: "Offline Action Queue",
+    description:
+      "Queues outgoing messages, edits, deletes, and reactions in SQLite while offline and auto-flushes in order on reconnect.",
+    category: "Chat",
+    defaultEnabled: true,
+  },
+  {
+    id: "double_click_actions",
+    name: "Double-Click Quick Reply / Edit",
+    description:
+      "Double-click someone else's message to quick-reply, or double-click your own message to edit immediately.",
+    category: "Chat",
+    defaultEnabled: true,
+  },
+  {
+    id: "keyword_highlights",
+    name: "Keyword Highlights & Noise Filters",
+    description:
+      "Highlights messages matching your custom keywords and collapses spam/noise patterns locally.",
     category: "Chat",
     defaultEnabled: false,
   },

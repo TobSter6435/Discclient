@@ -2,6 +2,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
+    if let Some(code) = discclient_lib::maybe_run_cli() {
+        std::process::exit(code);
+    }
+
     // Work around WebKitGTK blank/white rendering on Linux Wayland compositors when unset.
     #[cfg(target_os = "linux")]
     {

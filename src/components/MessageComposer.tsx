@@ -44,16 +44,78 @@ import {
 } from "./ChatView";
 import {
   IconFile,
+  IconMic,
   IconRefresh,
   IconSliders,
   IconStar,
   IconSticker,
 } from "./Icons";
+import { VoiceRecorderBar } from "./VoiceRecorderBar";
+
+const DISCORD_IMAGE_LIMIT_BYTES = 9.5 * 1024 * 1024;
 
 interface StagedAttachment {
   id: string;
   file: File;
+  originalFile: File;
+  originalSize: number;
+  compressed: boolean;
+  compressing?: boolean;
+  spoiler: boolean;
   previewUrl: string | null;
+}
+
+/** Locally downscales/re-encodes an oversized image via canvas so it fits under Discord's 10MB non-Nitro wall. */
+async function compressImageToFit(
+  file: File,
+  maxBytes = DISCORD_IMAGE_LIMIT_BYTES
+): Promise<File> {
+  const bitmapUrl = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error("Could not decode image"));
+      el.src = bitmapUrl;
+    });
+
+    let scale = 1;
+    let quality = 0.88;
+    const canvas = document.createElement("canvas");
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return file;
+
+    for (let attempt = 0; attempt < 7; attempt++) {
+      const w = Math.max(320, Math.round(img.naturalWidth * scale));
+      const h = Math.max(320, Math.round(img.naturalHeight * scale));
+      canvas.width = w;
+      canvas.height = h;
+      ctx.clearRect(0, 0, w, h);
+      ctx.drawImage(img, 0, 0, w, h);
+
+      const blob = await new Promise<Blob | null>((resolve) =>
+        canvas.toBlob(resolve, "image/webp", quality)
+      );
+      if (blob && blob.size <= maxBytes) {
+        const nextName = file.name.replace(/\.[a-z0-9]+$/i, "") + ".webp";
+        return new File([blob], nextName, { type: "image/webp" });
+      }
+
+      if (quality > 0.56) quality -= 0.12;
+      else scale *= 0.78;
+    }
+
+    const fallbackBlob = await new Promise<Blob | null>((resolve) =>
+      canvas.toBlob(resolve, "image/jpeg", 0.65)
+    );
+    if (fallbackBlob && fallbackBlob.size < file.size) {
+      const nextName = file.name.replace(/\.[a-z0-9]+$/i, "") + ".jpg";
+      return new File([fallbackBlob], nextName, { type: "image/jpeg" });
+    }
+    return file;
+  } finally {
+    URL.revokeObjectURL(bitmapUrl);
+  }
 }
 
 interface SlashCommandItem {
@@ -171,6 +233,14 @@ interface MessageComposerProps {
   onToggleFavoriteGif: (gif: GifResult, nextFav: boolean) => void;
   onSend: (content: string, files: UploadFile[]) => Promise<boolean>;
   onSendSticker: (sticker: GuildSticker) => Promise<void>;
+  onSendVoiceMessage?: (
+    audioBase64: string,
+    durationSecs: number,
+    waveform: number[]
+  ) => Promise<void>;
+  onEditLastMessage?: () => void;
+  droppedFiles?: File[] | null;
+  onDroppedFilesConsumed?: () => void;
   onNotify?: (msg: string) => void;
 }
 
@@ -1172,10 +1242,15 @@ export function MessageComposer({
   onToggleFavoriteGif,
   onSend,
   onSendSticker,
+  onSendVoiceMessage,
+  onEditLastMessage,
+  droppedFiles,
+  onDroppedFilesConsumed,
   onNotify,
 }: MessageComposerProps) {
   const [attachments, setAttachments] = useState<StagedAttachment[]>([]);
   const [popover, setPopover] = useState<ActivePopover>(null);
+  const [recordingVoice, setRecordingVoice] = useState(false);
 
   const [formatMode, setFormatMode] = useState(false);
   const [formatMenu, setFormatMenu] = useState<FormatMenuState | null>(null);
@@ -1707,21 +1782,124 @@ export function MessageComposer({
     });
   }
 
-  function addFiles(fileList: FileList | File[]) {
-    const incoming = Array.from(fileList);
-    if (incoming.length === 0) return;
+  const addFiles = useCallback(
+    (fileList: FileList | File[]) => {
+      const incoming = Array.from(fileList);
+      if (incoming.length === 0) return;
 
-    setAttachments((prev) => {
-      const remainingSlots = Math.max(0, 10 - prev.length);
-      const nextItems = incoming.slice(0, remainingSlots).map((file) => ({
-        id: `${file.name}-${file.size}-${Date.now()}-${Math.random()}`,
-        file,
-        previewUrl: file.type.startsWith("image/")
-          ? URL.createObjectURL(file)
-          : null,
-      }));
-      return [...prev, ...nextItems];
-    });
+      const created: StagedAttachment[] = incoming.slice(0, 10).map((file) => {
+        const isImg =
+          file.type.startsWith("image/") && file.type !== "image/gif";
+        const needsAutoCompress =
+          settings.textMedia.autoCompressImages &&
+          isImg &&
+          file.size > DISCORD_IMAGE_LIMIT_BYTES;
+        return {
+          id: `${file.name}-${file.size}-${Date.now()}-${Math.random()}`,
+          file,
+          originalFile: file,
+          originalSize: file.size,
+          compressed: false,
+          compressing: needsAutoCompress,
+          spoiler: false,
+          previewUrl: file.type.startsWith("image/")
+            ? URL.createObjectURL(file)
+            : null,
+        };
+      });
+
+      setAttachments((prev) => {
+        const remainingSlots = Math.max(0, 10 - prev.length);
+        return [...prev, ...created.slice(0, remainingSlots)];
+      });
+
+      for (const item of created) {
+        if (item.compressing) {
+          void compressImageToFit(item.originalFile)
+            .then((nextFile) => {
+              setAttachments((prev) =>
+                prev.map((a) =>
+                  a.id === item.id
+                    ? {
+                        ...a,
+                        file: nextFile,
+                        compressed: nextFile.size < a.originalSize,
+                        compressing: false,
+                      }
+                    : a
+                )
+              );
+              if (nextFile.size < item.originalSize) {
+                onNotify?.(
+                  `Auto-compressed ${item.originalFile.name}: ${formatFileSize(
+                    item.originalSize
+                  )} → ${formatFileSize(nextFile.size)}`
+                );
+              }
+            })
+            .catch(() => {
+              setAttachments((prev) =>
+                prev.map((a) =>
+                  a.id === item.id ? { ...a, compressing: false } : a
+                )
+              );
+            });
+        }
+      }
+    },
+    [onNotify, settings.textMedia.autoCompressImages]
+  );
+
+  // Consume files dragged-and-dropped onto the ChatView area.
+  useEffect(() => {
+    if (droppedFiles && droppedFiles.length > 0) {
+      addFiles(droppedFiles);
+      onDroppedFilesConsumed?.();
+    }
+  }, [droppedFiles, addFiles, onDroppedFilesConsumed]);
+
+  function toggleAttachmentSpoiler(id: string) {
+    setAttachments((prev) =>
+      prev.map((a) => (a.id === id ? { ...a, spoiler: !a.spoiler } : a))
+    );
+  }
+
+  function toggleAttachmentCompress(id: string) {
+    const target = attachments.find((a) => a.id === id);
+    if (!target || target.compressing) return;
+    if (target.compressed) {
+      setAttachments((prev) =>
+        prev.map((a) =>
+          a.id === id
+            ? { ...a, file: a.originalFile, compressed: false }
+            : a
+        )
+      );
+      return;
+    }
+    setAttachments((prev) =>
+      prev.map((a) => (a.id === id ? { ...a, compressing: true } : a))
+    );
+    void compressImageToFit(target.originalFile)
+      .then((nextFile) => {
+        setAttachments((prev) =>
+          prev.map((a) =>
+            a.id === id
+              ? {
+                  ...a,
+                  file: nextFile,
+                  compressed: nextFile.size < a.originalSize,
+                  compressing: false,
+                }
+              : a
+          )
+        );
+      })
+      .catch(() => {
+        setAttachments((prev) =>
+          prev.map((a) => (a.id === id ? { ...a, compressing: false } : a))
+        );
+      });
   }
 
   function removeAttachment(id: string) {
@@ -1821,7 +1999,10 @@ export function MessageComposer({
 
     const encodedFiles: UploadFile[] = await Promise.all(
       currentAttachments.map(async (item) => ({
-        filename: item.file.name,
+        filename:
+          item.spoiler && !item.file.name.startsWith("SPOILER_")
+            ? `SPOILER_${item.file.name}`
+            : item.file.name,
         content_type: item.file.type || null,
         data_base64: await fileToBase64(item.file),
       }))
@@ -1880,6 +2061,12 @@ export function MessageComposer({
         setCursorPos(0);
         return;
       }
+    }
+
+    if (event.key === "ArrowUp" && !draft.trim() && attachments.length === 0) {
+      event.preventDefault();
+      onEditLastMessage?.();
+      return;
     }
 
     if (event.key === "Enter" && !event.shiftKey) {
@@ -2186,35 +2373,85 @@ export function MessageComposer({
 
       {attachments.length > 0 && (
         <div className="attachment-tray">
-          {attachments.map((item) => (
-            <div className="attachment-chip" key={item.id}>
-              {item.previewUrl ? (
-                <img
-                  className="attachment-chip-thumb"
-                  src={item.previewUrl}
-                  alt={item.file.name}
-                />
-              ) : (
-                <span className="attachment-chip-icon" aria-hidden="true">
-                  <IconFile size={17} />
+          {attachments.map((item) => {
+            const isCompressibleImage =
+              item.originalFile.type.startsWith("image/") &&
+              item.originalFile.type !== "image/gif";
+            const oversized = item.file.size > DISCORD_IMAGE_LIMIT_BYTES;
+            return (
+              <div className="attachment-chip" key={item.id}>
+                {item.previewUrl ? (
+                  <img
+                    className={
+                      item.spoiler
+                        ? "attachment-chip-thumb attachment-chip-spoiler"
+                        : "attachment-chip-thumb"
+                    }
+                    src={item.previewUrl}
+                    alt={item.file.name}
+                  />
+                ) : (
+                  <span className="attachment-chip-icon" aria-hidden="true">
+                    <IconFile size={17} />
+                  </span>
+                )}
+                <span className="attachment-chip-meta">
+                  <span className="attachment-chip-name">{item.file.name}</span>
+                  <span className="attachment-chip-size">
+                    {item.compressing
+                      ? "Compressing…"
+                      : item.compressed
+                        ? `${formatFileSize(item.originalSize)} → ${formatFileSize(
+                            item.file.size
+                          )}`
+                        : formatFileSize(item.file.size)}
+                    {oversized && !item.compressing ? " · >10MB" : ""}
+                  </span>
                 </span>
-              )}
-              <span className="attachment-chip-meta">
-                <span className="attachment-chip-name">{item.file.name}</span>
-                <span className="attachment-chip-size">
-                  {formatFileSize(item.file.size)}
-                </span>
-              </span>
-              <button
-                type="button"
-                className="icon-btn"
-                onClick={() => removeAttachment(item.id)}
-                aria-label={`Remove ${item.file.name}`}
-              >
-                ×
-              </button>
-            </div>
-          ))}
+                {isCompressibleImage &&
+                  (item.originalSize > DISCORD_IMAGE_LIMIT_BYTES ||
+                    item.compressed) && (
+                    <button
+                      type="button"
+                      className={
+                        item.compressed
+                          ? "att-chip-tag att-chip-tag-on"
+                          : "att-chip-tag"
+                      }
+                      onClick={() => toggleAttachmentCompress(item.id)}
+                      disabled={item.compressing}
+                      title={
+                        item.compressed
+                          ? "Restore original file"
+                          : "Compress to fit under 10 MB"
+                      }
+                    >
+                      {item.compressed ? "Compressed" : "Compress"}
+                    </button>
+                  )}
+                <button
+                  type="button"
+                  className={
+                    item.spoiler
+                      ? "att-chip-tag att-chip-tag-on"
+                      : "att-chip-tag"
+                  }
+                  onClick={() => toggleAttachmentSpoiler(item.id)}
+                  title="Mark attachment as Spoiler"
+                >
+                  Spoiler
+                </button>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  onClick={() => removeAttachment(item.id)}
+                  aria-label={`Remove ${item.file.name}`}
+                >
+                  ×
+                </button>
+              </div>
+            );
+          })}
         </div>
       )}
 
@@ -2226,6 +2463,16 @@ export function MessageComposer({
         onChange={handleFileChange}
       />
 
+      {recordingVoice && onSendVoiceMessage ? (
+        <VoiceRecorderBar
+          sending={sending}
+          onCancel={() => setRecordingVoice(false)}
+          onSendVoice={async (b64, dur, wf) => {
+            await onSendVoiceMessage(b64, dur, wf);
+            setRecordingVoice(false);
+          }}
+        />
+      ) : (
       <div
         data-edit-zone="composer"
         className={
@@ -2366,6 +2613,29 @@ export function MessageComposer({
               );
             }
 
+            if (actionKey === "voice") {
+              if (!settings.declutter.showVoiceButton || !onSendVoiceMessage) {
+                return null;
+              }
+              return (
+                <button
+                  key="voice"
+                  type="button"
+                  data-edit-item="composer:voice"
+                  className="composer-icon-btn"
+                  onClick={() => {
+                    setPopover(null);
+                    setRecordingVoice(true);
+                  }}
+                  disabled={sending}
+                  title="Record & Send Voice Message"
+                  aria-label="Record voice message"
+                >
+                  <IconMic size={16} />
+                </button>
+              );
+            }
+
             if (actionKey === "silent") {
               if (!silentPluginOn || !settings.declutter.showSilentTypingButton) {
                 return null;
@@ -2488,6 +2758,7 @@ export function MessageComposer({
           })}
         </div>
       </div>
+      )}
 
       {/* Native-style Format Mode right-click context menu */}
       {formatMenu && (

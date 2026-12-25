@@ -46,6 +46,7 @@ export interface DeclutterConfig {
   showGifButton: boolean;
   showStickerButton: boolean;
   showEmojiButton: boolean;
+  showVoiceButton: boolean;
   showSilentTypingButton: boolean;
   showFormatModeButton: boolean;
   showSendButton: boolean;
@@ -70,6 +71,7 @@ export type ComposerActionKey =
   | "gif"
   | "sticker"
   | "emoji"
+  | "voice"
   | "silent"
   | "format"
   | "send";
@@ -103,6 +105,7 @@ export interface TextMediaPrefs {
   autoConvertEmoji: boolean;
   revealSpoilersOnHover: boolean;
   use24HourTime: boolean;
+  autoCompressImages: boolean;
 }
 
 export interface AccessibilityPrefs {
@@ -122,6 +125,12 @@ export interface KeybindPrefs {
 
 export interface AdvancedPrefs {
   developerMode: boolean;
+  developerCliEnabled: boolean;
+}
+
+export interface ChatFilterPrefs {
+  highlightKeywords: string[];
+  mutePatterns: string[];
 }
 
 export interface ClientSettings {
@@ -133,6 +142,7 @@ export interface ClientSettings {
   accessibility: AccessibilityPrefs;
   keybinds: KeybindPrefs;
   advanced: AdvancedPrefs;
+  chatFilters: ChatFilterPrefs;
   plugins: Record<PluginId, boolean>;
 }
 
@@ -235,6 +245,7 @@ export const DEFAULT_SETTINGS: ClientSettings = {
     showGifButton: true,
     showStickerButton: true,
     showEmojiButton: true,
+    showVoiceButton: true,
     showSilentTypingButton: true,
     showFormatModeButton: true,
     showSendButton: true,
@@ -257,7 +268,7 @@ export const DEFAULT_SETTINGS: ClientSettings = {
     memberListSide: "right",
     sidebarWidth: 244,
     memberListWidth: 236,
-    composerOrder: ["gif", "sticker", "emoji", "silent", "format", "send"],
+    composerOrder: ["gif", "sticker", "emoji", "voice", "silent", "format", "send"],
     sidebarSectionOrder: ["friends", "requests", "nitro", "pinned", "dms"],
   },
   notifications: {
@@ -272,6 +283,7 @@ export const DEFAULT_SETTINGS: ClientSettings = {
     autoConvertEmoji: true,
     revealSpoilersOnHover: false,
     use24HourTime: false,
+    autoCompressImages: true,
   },
   accessibility: {
     reducedMotion: false,
@@ -288,6 +300,11 @@ export const DEFAULT_SETTINGS: ClientSettings = {
   },
   advanced: {
     developerMode: true,
+    developerCliEnabled: false,
+  },
+  chatFilters: {
+    highlightKeywords: [],
+    mutePatterns: [],
   },
   plugins: buildDefaultPluginMap(),
 };
@@ -318,7 +335,13 @@ export function mergeClientSettings(raw: unknown): ClientSettings {
       composerOrder:
         Array.isArray(obj.layout?.composerOrder) &&
         obj.layout.composerOrder.length > 0
-          ? obj.layout.composerOrder
+          ? (obj.layout.composerOrder.includes("voice")
+              ? obj.layout.composerOrder
+              : [
+                  ...obj.layout.composerOrder.slice(0, 3),
+                  "voice",
+                  ...obj.layout.composerOrder.slice(3),
+                ])
           : base.layout.composerOrder,
       sidebarSectionOrder:
         Array.isArray(obj.layout?.sidebarSectionOrder) &&
@@ -331,6 +354,14 @@ export function mergeClientSettings(raw: unknown): ClientSettings {
     accessibility: { ...base.accessibility, ...(obj.accessibility ?? {}) },
     keybinds: { ...base.keybinds, ...(obj.keybinds ?? {}) },
     advanced: { ...base.advanced, ...(obj.advanced ?? {}) },
+    chatFilters: {
+      highlightKeywords: Array.isArray(obj.chatFilters?.highlightKeywords)
+        ? obj.chatFilters.highlightKeywords
+        : [],
+      mutePatterns: Array.isArray(obj.chatFilters?.mutePatterns)
+        ? obj.chatFilters.mutePatterns
+        : [],
+    },
     plugins: { ...base.plugins, ...(obj.plugins ?? {}) },
   };
 }
@@ -365,7 +396,7 @@ export function buildClassicDiscordSettings(
       serverRailSide: "left",
       memberListSide: "right",
       sidebarWidth: 244,
-      composerOrder: ["gif", "sticker", "emoji", "silent", "format", "send"],
+      composerOrder: ["gif", "sticker", "emoji", "voice", "silent", "format", "send"],
       sidebarSectionOrder: ["friends", "requests", "nitro", "pinned", "dms"],
     },
   };
@@ -459,6 +490,8 @@ export function applySettingsToDocument(settings: ClientSettings): void {
   root.dataset.highContrast = settings.accessibility.highContrastBorders
     ? "1"
     : "0";
+  root.dataset.customSaturation =
+    settings.accessibility.saturation !== 100 ? "1" : "0";
 
   let styleEl = document.getElementById(
     CUSTOM_CSS_STYLE_ID

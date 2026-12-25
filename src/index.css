@@ -1088,8 +1088,11 @@ textarea {
 .content-column {
   flex: 1;
   min-width: 0;
+  min-height: 0;
+  height: 100%;
   display: flex;
   flex-direction: column;
+  overflow: hidden;
   background: var(--bg-base);
 }
 
@@ -1108,8 +1111,10 @@ textarea {
 .main-pane {
   flex: 1;
   min-height: 0;
+  min-width: 0;
   display: flex;
   flex-direction: column;
+  overflow: hidden;
 }
 
 .pane-empty {
@@ -1177,12 +1182,12 @@ textarea {
 }
 
 .chat-messages {
-  flex: 1;
-  min-height: 0;
+  position: absolute;
+  inset: 0;
   overflow-y: auto;
+  overflow-x: hidden;
   padding: 16px 0 12px;
-  display: flex;
-  flex-direction: column;
+  display: block;
 }
 
 .load-older-wrap {
@@ -4857,6 +4862,7 @@ textarea {
   position: relative;
   flex: 1;
   min-height: 0;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
 }
@@ -6270,6 +6276,9 @@ textarea:focus-visible {
 
 body {
   font-size: calc(14px * var(--font-scale));
+}
+
+[data-custom-saturation="1"] body {
   filter: saturate(var(--app-saturation));
 }
 
@@ -8207,4 +8216,537 @@ body {
   display: flex;
   align-items: center;
   justify-content: flex-end;
+}
+
+
+/* ============================================================================
+ * Core Chatting Finalization: Split-View, Bookmarks/Inbox Drawers, Voice
+ * Recorder & Download, Offline Queue, OpenGraph Cards, Filters & CLI Docs
+ * ========================================================================== */
+
+/* Split-View Workspace */
+.split-workspace {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  align-items: stretch;
+  overflow: hidden;
+}
+
+.split-pane {
+  min-width: 280px;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.chat-pane {
+  position: relative;
+}
+
+.split-divider {
+  width: 5px;
+  flex-shrink: 0;
+  cursor: col-resize;
+  background: var(--border-subtle);
+  transition: background-color 0.12s ease;
+}
+
+.split-divider:hover {
+  background: var(--accent);
+}
+
+.chat-pane-split {
+  border-left: none;
+}
+
+/* Offline Status Banner & Queued Message Chips */
+.offline-status-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 14px;
+  background: rgba(229, 169, 59, 0.12);
+  border-bottom: 1px solid rgba(229, 169, 59, 0.3);
+  color: #f3c969;
+  font-size: 12px;
+}
+
+.offline-bar-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.msg-row-queued {
+  opacity: 0.78;
+  border-left: 2px dashed var(--idle);
+}
+
+.msg-queued-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: rgba(229, 169, 59, 0.14);
+  border: 1px solid rgba(229, 169, 59, 0.34);
+  color: #f3c969;
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+.msg-queued-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 0 3px;
+  text-decoration: underline;
+}
+
+.msg-queued-btn-cancel {
+  color: var(--danger);
+}
+
+/* Persistent Edit History Interactive Toggle */
+.msg-edited-toggle {
+  border: none;
+  background: transparent;
+  padding: 0 2px;
+  margin-left: 4px;
+  font-size: 11px;
+  color: var(--accent);
+  cursor: pointer;
+}
+
+.msg-edited-toggle:hover {
+  text-decoration: underline;
+}
+
+/* Keyword Highlights & Noise Filter Collapse */
+.msg-row-keyword {
+  background: color-mix(in srgb, var(--accent) 11%, transparent);
+  border-left: 2px solid var(--accent);
+}
+
+.msg-noise-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+/* Code Block Copy Checkmark Feedback */
+.code-copy-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.code-copy-btn-done {
+  color: var(--success);
+  border-color: var(--success-border);
+}
+
+/* Rich OpenGraph Fallback Preview Card */
+.og-probe {
+  height: 1px;
+  width: 1px;
+}
+
+.og-card {
+  margin-top: 6px;
+  max-width: 460px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  border-left: 3px solid var(--accent);
+  background: var(--bg-sidebar);
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  text-decoration: none;
+  color: inherit;
+  transition: border-color 0.12s ease, background-color 0.12s ease;
+}
+
+.og-card:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-elevated);
+}
+
+.og-card-body {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.og-card-site {
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+}
+
+.og-card-title {
+  font-size: 13px;
+  color: var(--link);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+
+.og-card-desc {
+  font-size: 12px;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+
+.og-card-thumb {
+  width: 68px;
+  height: 68px;
+  border-radius: var(--radius-sm);
+  object-fit: cover;
+  flex-shrink: 0;
+}
+
+/* Drag-and-Drop Chat File Upload Overlay & Attachment Chip Tags */
+.chat-drop-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 40;
+  background: rgba(10, 12, 18, 0.72);
+  backdrop-filter: blur(4px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
+
+.chat-drop-card {
+  padding: 24px 32px;
+  border-radius: 14px;
+  border: 2px dashed var(--accent);
+  background: var(--bg-sidebar);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-primary);
+}
+
+.chat-drop-card span {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.attachment-chip-spoiler {
+  filter: blur(6px);
+}
+
+.att-chip-tag {
+  border: 1px solid var(--border-strong);
+  background: transparent;
+  color: var(--text-muted);
+  border-radius: 5px;
+  padding: 2px 6px;
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.att-chip-tag-on {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  color: var(--text-primary);
+}
+
+/* Native Desktop Voice Message Recorder & 1-Click Download */
+.voice-download-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  border: 1px solid var(--border-subtle);
+  background: transparent;
+  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.voice-download-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.voice-download-done {
+  color: var(--success);
+  border-color: var(--success-border);
+}
+
+.voice-recorder-bar {
+  min-height: 46px;
+  padding: 6px 10px;
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+  border: 1px solid var(--accent);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.voice-recorder-error {
+  border-color: var(--danger-border);
+  justify-content: space-between;
+}
+
+.voice-rec-error-text {
+  font-size: 12.5px;
+  color: var(--danger);
+}
+
+.voice-rec-trash {
+  color: var(--danger);
+}
+
+.voice-rec-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.voice-rec-dot-live {
+  background: var(--danger);
+  box-shadow: 0 0 8px var(--danger);
+}
+
+.voice-rec-timer {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  font-weight: 600;
+  min-width: 36px;
+  color: var(--text-primary);
+}
+
+.voice-rec-wave {
+  flex: 1;
+  height: 26px;
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  overflow: hidden;
+}
+
+.voice-rec-bar {
+  flex: 1;
+  min-width: 2px;
+  border-radius: 999px;
+  background: var(--accent);
+  transition: height 0.08s ease;
+}
+
+.voice-rec-bar-ready {
+  background: var(--success);
+}
+
+/* Bookmarks & Fast Inbox Slide-Over Drawers */
+.drawer-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1150;
+  background: rgba(0, 0, 0, 0.45);
+  display: flex;
+  justify-content: flex-end;
+}
+
+.side-drawer {
+  width: min(400px, calc(100vw - 24px));
+  height: 100%;
+  background: var(--bg-sidebar);
+  border-left: 1px solid var(--border-strong);
+  display: flex;
+  flex-direction: column;
+  box-shadow: -12px 0 36px rgba(0, 0, 0, 0.45);
+}
+
+.side-drawer-head {
+  padding: 16px 18px;
+  border-bottom: 1px solid var(--border-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.side-drawer-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-primary);
+}
+
+.side-drawer-title-row h2 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.side-drawer-search {
+  position: relative;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--border-subtle);
+  display: flex;
+  align-items: center;
+}
+
+.side-drawer-search .plugin-search-icon {
+  left: 26px;
+}
+
+.side-drawer-scroll {
+  flex: 1;
+  overflow-y: auto;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.drawer-card {
+  padding: 11px 12px;
+  border-radius: var(--radius-md);
+  background: var(--bg-base);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.drawer-card-top {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.drawer-card-author {
+  font-size: 12.5px;
+  color: var(--text-primary);
+}
+
+.drawer-card-channel {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.drawer-card-body {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+  word-break: break-word;
+}
+
+.drawer-card-note {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--accent);
+}
+
+.drawer-card-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.inbox-reply-form {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.inbox-reply-input {
+  flex: 1;
+  height: 30px;
+  font-size: 12px;
+}
+
+/* Settings: SQLite Cache Stats Grid, Plugin Foot & CLI Cheat Sheet */
+.plugin-card-foot {
+  margin-top: 4px;
+  display: flex;
+  justify-content: flex-end;
+}
+
+.cache-stats-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.cache-stat-box {
+  padding: 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-base);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.cache-stat-box strong {
+  font-size: 15px;
+  font-family: var(--font-mono);
+  color: var(--text-primary);
+}
+
+.cache-stat-box span {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.cli-cheatsheet {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.cli-cmd-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-base);
+  border: 1px solid var(--border-subtle);
+}
+
+.cli-cmd-row code {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--text-primary);
+  overflow-x: auto;
+  white-space: nowrap;
 }

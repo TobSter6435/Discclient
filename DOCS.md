@@ -40,6 +40,8 @@ Discclient/
 │   │   ├── ThemeEditor.tsx           # Live color tokens, 4 presets, wallpaper/blur/brightness, typography, JSON import/export & live CSS
 │   │   ├── LayoutCustomizer.tsx      # Drag-and-drop toolbar & sidebar order, panel flip/width, full declutter visibility toggles
 │   │   ├── VisualEditOverlay.tsx     # Live Visual Edit Mode directly on the real client (click-to-style, drag-to-reorder, right-click navigate)
+│   │   ├── VoiceRecorderBar.tsx      # Native desktop voice message recorder (live waveform, pause/resume, preview, Ogg/Opus upload)
+│   │   ├── BookmarksAndInbox.tsx     # SQLite Bookmarks Drawer (Ctrl+B) & Unified Fast Inbox (Ctrl+I) with inline quick-reply
 │   │   ├── ProfileEditor.tsx         # Synced Discord profile editor, Unlimited Client-Side style & CustomizeUserModal
 │   │   ├── NitroJokePage.tsx         # "Just Kidding." Nitro easter-egg screen linking to free Theme & Profile Studio
 │   │   ├── QuickSwitcher.tsx         # Fuzzy Ctrl+K / Ctrl+T conversation/channel/server launcher
@@ -61,8 +63,10 @@ Discclient/
 │       ├── lib.rs                    # AppState, command registration, login WebView handoff & window transitions
 │       ├── auth.rs                   # Token normalization, validation (/users/@me) and avatar URL helpers
 │       ├── storage.rs                # OS keyring + AppData session, multi-account & ready_cache persistence
+│       ├── cache.rs                  # Embedded SQLite (rusqlite bundled + FTS5 + WAL): messages, offline queue, edit/delete logs, bookmarks, OpenGraph
+│       ├── cli.rs                    # Opt-in Developer Terminal CLI + secure 0600 local IPC socket + headless fallback + rate limiter
 │       ├── settings.rs               # Atomic 0600 persistence for AppData/settings.json & AppData/overrides.json
-│       ├── discord.rs                # Discord REST v9 client (messages, profile/account sync, devices, connections, GIFs, stickers)
+│       ├── discord.rs                # Discord REST v9 client (429 Retry-After backoff, OpenGraph, 3-step Ogg/Opus voice upload, GIFs, stickers)
 │       └── gateway.rs                # Discord Gateway v9 zlib-stream WebSocket, live op 3 presence updates & RTT ping
 ├── DOCS.md                           # This file
 └── README.md                         # Short repository overview
@@ -180,6 +184,36 @@ Discclient/
 
 ---
 
+## 5.6. Core Chatting Finalization (0ms SQLite Engine, Voice Messages, Split-View & CLI)
+
+- **0ms-Latency SQLite Engine (`cache.rs`, `ChatView.tsx`, `Sidebar.tsx`):**
+  - Embedded WAL-mode SQLite database (`AppData/cache.db`, `0600`) powered by `rusqlite` (`bundled` + FTS5) caches guilds, channels, users, messages, edit revisions, bookmarks, offline queue items, and OpenGraph previews.
+  - Hovering any channel/DM for 50 ms pre-warms its cached messages into memory; clicking renders in <2 ms while reconciling fresh messages silently in the background.
+  - Long timelines (`>160` messages) virtualize cleanly to stay locked at 60 fps while preserving per-channel scroll offset, unsent drafts, and active reply target.
+  - Instant `messages_fts` full-text search runs immediately alongside Discord's remote search, and Settings → Advanced displays live SQLite cache size and row counts.
+- **Toggleable Offline Action Queue & Gateway Resilience (`cache.rs`, `discord.rs`, `MainShell.tsx`):**
+  - Automatic `429 Retry-After` backoff inside `discord::request_json` + Gateway `RESUME` (op 6) with `session_id` & `seq`.
+  - When offline and the **Offline Action Queue** plugin is ON, outgoing messages queue in SQLite (`pending_actions`), render inline with a `Queued (Offline)` badge + **Retry / Cancel** buttons, and flush automatically in strict FIFO order on reconnect.
+- **Persistent SQLite Message Logger (`cache.rs`, `ChatView.tsx`, `SettingsModal.tsx`):**
+  - Deleted messages (`(deleted)`) and edit revision history (`(edited · history N)` interactive inline accordion with timestamps) persist across app restarts in SQLite, with a one-click **Clear Message Logs** button in Settings → Plugins.
+- **Upgraded Rich Links, OpenGraph & Power-User Chatting (`ChatView.tsx`, `MessageComposer.tsx`, `discord.rs`):**
+  - Click-to-play facades for Medal.tv, YouTube, TikTok, Twitch, Streamable, and direct videos; SSRF-safe Rust OpenGraph fallback cards cached in SQLite when Discord provides no embed.
+  - Drag-and-drop & `Ctrl+V` file uploads with **Spoiler** toggle and automatic/1-click canvas **Auto-Compression** to WebP/JPEG under Discord's 10 MB non-Nitro wall.
+  - `↑` in an empty composer edits your last sent message; toggleable **Double-Click Quick Reply / Edit**; **Local Keyword Highlights & Noise Filters**; and crisp language-badged code blocks with checkmark Copy feedback.
+- **Signature Features (`MainShell.tsx`, `BookmarksAndInbox.tsx`):**
+  - **Split-View:** Open a second chat side-by-side (`Shift+Click` any channel/DM or click the Split header icon) with a draggable divider.
+  - **Local Bookmarks (`Ctrl+B`):** SQLite-backed message bookmarks with tags, notes, instant search, and jump-to-message.
+  - **Unified Fast Inbox (`Ctrl+I`):** Shows unread DMs and mentions across servers with inline Quick-Reply without leaving your active channel.
+- **Native Desktop Voice Messages (`VoiceRecorderBar.tsx`, `discord.rs`, `ChatView.tsx`):**
+  - Record straight from your PC mic with a live animated waveform, timer, Pause/Resume, Preview playback, Trash, and Send.
+  - Pure-Rust WebM/Opus → Ogg/Opus remuxer (plus `ffmpeg` fallback) + real 3-step Discord attachment upload (`POST /channels/{id}/attachments` → `PUT upload_url` → `POST /messages` with `flags: 8192`, `duration_secs`, and base64 `waveform`).
+  - **1-Click Voice Download** button on every inline voice player saves `voice-<author>-<timestamp>.ogg` cleanly.
+- **Opt-In Developer Terminal CLI (`cli.rs`, `main.rs`, `SettingsModal.tsx`):**
+  - Disabled by default (`Settings → Advanced → Developer CLI`). Supports `discclient send <target> "<msg>|-" [--file <path>]`, `discclient status <state> [text]`, and `discclient channels [query] [--json]`.
+  - Routes through a `0600` local Unix Domain Socket (`XDG_RUNTIME_DIR/discclient.ipc.sock`) when the GUI is open and falls back to headless execution when closed, with a built-in soft rate limiter (~1.4 sends/sec) and zero exposed HTTP ports.
+
+---
+
 ## 6. Tauri Commands Reference
 
 | Command | Arguments | Return |
@@ -214,6 +248,12 @@ Discclient/
 | `load_profile_overrides` / `save_profile_override` / `reset_profile_override` | `{ userId?, overrideData? }` | `ProfileOverridesMap` |
 | `get_account_details` / `update_own_account` / `update_own_profile` / `update_own_status` | `{ ... }` | `AccountDetails` / `void` |
 | `get_auth_sessions` / `revoke_auth_session` / `get_user_connections` / `update_privacy_settings` | `{ ... }` | `AuthSessionInfo[]` / `UserConnection[]` / `void` |
+| `search_local_messages` / `get_cache_stats` | `{ query, channelId?, limit? }` | `LocalSearchHit[]` / `CacheStats` |
+| `record_message_edit_log` / `record_message_delete_log` / `get_channel_message_logs` / `clear_message_logs` | `{ ... }` | `ChannelMessageLogs` / `void` |
+| `enqueue_offline_action` / `list_offline_actions` / `remove_offline_action` / `flush_offline_actions` | `{ ... }` | `PendingAction[]` / `FlushedActionResult[]` |
+| `upsert_bookmark` / `remove_bookmark` / `list_bookmarks` | `{ entry / messageId / query? }` | `BookmarkEntry[]` / `void` |
+| `fetch_opengraph_preview` | `{ url }` | `OpenGraphMeta` |
+| `send_voice_message` | `{ channelId, audioBase64, durationSecs, waveform, replyToMessageId? }` | `Message` |
 
 ---
 
