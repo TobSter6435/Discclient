@@ -12,6 +12,7 @@ import {
   DiscordUser,
   DmChannel,
   GuildSummary,
+  ProfileOverridesMap,
   ReadStateEntry,
   SavedAccountSummary,
   UserSummary,
@@ -23,20 +24,32 @@ import {
   prefetchChannelMessages,
 } from "../lib/api";
 import {
+  ClientSettings,
+  isPluginOn,
+  resolveEffectiveUser,
+} from "../lib/settings";
+import {
   IconHash,
   IconLock,
   IconMail,
   IconMegaphone,
+  IconNitro,
   IconPin,
+  IconSettings,
   IconStar,
   IconUsers,
 } from "./Icons";
 
 interface SidebarProps {
   currentUser: DiscordUser;
+  settings: ClientSettings;
+  profileOverrides: ProfileOverridesMap;
+  ownStatus: string;
+  ownCustomStatus: string;
   selectedGuild: GuildSummary | null;
   showingFavorites: boolean;
   showingRequests: boolean;
+  showingNitro: boolean;
   guilds: GuildSummary[];
   favoriteGuildIds: Set<string>;
   favoriteDmIds: Set<string>;
@@ -59,6 +72,9 @@ interface SidebarProps {
   switchingAccountId: string | null;
   onSelectFriends: () => void;
   onSelectRequests: () => void;
+  onSelectNitro: () => void;
+  onOpenSettings: () => void;
+  onQuickStatusChange: (status: string, customText: string) => void;
   onOpenQuickSwitcher: () => void;
   onSelectChannel: (channelId: string, openInNewTab?: boolean) => void;
   onSelectGuild: (guildId: string, openInNewTab?: boolean) => void;
@@ -73,13 +89,19 @@ interface SidebarProps {
   onRemoveSavedAccount: (userId: string) => void;
   onOpenUserProfile: (user: UserSummary, guildId: string | null) => void;
   onOpenDmContextMenu: (e: ReactMouseEvent, dm: DmChannel) => void;
+  onOpenChannelContextMenu?: (e: ReactMouseEvent, channel: ChannelSummary) => void;
 }
 
 export const Sidebar = memo(function Sidebar({
   currentUser,
+  settings,
+  profileOverrides,
+  ownStatus,
+  ownCustomStatus,
   selectedGuild,
   showingFavorites,
   showingRequests,
+  showingNitro,
   guilds,
   favoriteGuildIds,
   favoriteDmIds,
@@ -102,6 +124,9 @@ export const Sidebar = memo(function Sidebar({
   switchingAccountId,
   onSelectFriends,
   onSelectRequests,
+  onSelectNitro,
+  onOpenSettings,
+  onQuickStatusChange,
   onOpenQuickSwitcher,
   onSelectChannel,
   onSelectGuild,
@@ -116,6 +141,7 @@ export const Sidebar = memo(function Sidebar({
   onRemoveSavedAccount,
   onOpenUserProfile,
   onOpenDmContextMenu,
+  onOpenChannelContextMenu,
 }: SidebarProps) {
   const [collapsedCategories, setCollapsedCategories] = useState<
     Record<string, boolean>
@@ -125,7 +151,17 @@ export const Sidebar = memo(function Sidebar({
   const [tokenInput, setTokenInput] = useState("");
   const [tokenBusy, setTokenBusy] = useState(false);
   const [tokenError, setTokenError] = useState<string | null>(null);
+  const [customStatusDraft, setCustomStatusDraft] = useState(ownCustomStatus);
   const switcherRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    setCustomStatusDraft(ownCustomStatus);
+  }, [ownCustomStatus]);
+
+  const localThemesEnabled = isPluginOn(settings, "local_profile_themes");
+  const showHiddenPlugin = isPluginOn(settings, "show_hidden_channels");
+  const favoritesPlugin = isPluginOn(settings, "favorites_hub");
+  const badgeStyle = settings.notifications.unreadBadgeStyle;
   const hoverPrefetchTimerRef = useRef<number | null>(null);
 
   function schedulePrefetch(channelId: string) {
@@ -244,6 +280,12 @@ export const Sidebar = memo(function Sidebar({
 
   function dmDisplayTitle(dm: DmChannel): string {
     if (dm.kind === 1 && dm.recipients[0]) {
+      const eff = resolveEffectiveUser(
+        dm.recipients[0],
+        profileOverrides,
+        localThemesEnabled
+      );
+      if (eff.override?.displayName) return eff.displayName;
       const customNick = friendNicknames[dm.recipients[0].id];
       if (customNick) return customNick;
     }
@@ -252,10 +294,16 @@ export const Sidebar = memo(function Sidebar({
 
   function renderDmRow(dm: DmChannel, isPinnedRow: boolean, showUnfavBtn = false) {
     const active =
-      !showingFriends && !showingRequests && activeChannelId === dm.id;
+      !showingFriends &&
+      !showingRequests &&
+      !showingNitro &&
+      activeChannelId === dm.id;
     const title = dmDisplayTitle(dm);
-    const avatar = getDmAvatar(dm);
     const peer = dm.kind === 1 ? dm.recipients[0] ?? null : null;
+    const peerEff = peer
+      ? resolveEffectiveUser(peer, profileOverrides, localThemesEnabled)
+      : null;
+    const avatar = peerEff ? peerEff.avatarUrl : getDmAvatar(dm);
     const status = peer ? presences[peer.id] ?? "offline" : null;
     const rs = readStates[dm.id];
     const mentions = rs?.mention_count ?? 0;
@@ -286,7 +334,17 @@ export const Sidebar = memo(function Sidebar({
           }}
           onContextMenu={(e) => onOpenDmContextMenu(e, dm)}
         >
-          <span className="dm-avatar-wrap">
+          <span
+            className="dm-avatar-wrap"
+            style={
+              peerEff?.avatarBorderColor
+                ? {
+                    borderRadius: "50%",
+                    boxShadow: `0 0 0 2px ${peerEff.avatarBorderColor}`,
+                  }
+                : undefined
+            }
+          >
             {avatar ? (
               <img className="dm-avatar" src={avatar} alt="" loading="lazy" />
             ) : (
@@ -305,7 +363,14 @@ export const Sidebar = memo(function Sidebar({
           </span>
 
           <span className="dm-meta">
-            <span className="dm-title">{title}</span>
+            <span
+              className="dm-title"
+              style={
+                peerEff?.nameColor ? { color: peerEff.nameColor } : undefined
+              }
+            >
+              {title}
+            </span>
             {dm.kind === 3 && (
               <span className="dm-sub">
                 {dm.recipients.length + 1} members
@@ -319,11 +384,11 @@ export const Sidebar = memo(function Sidebar({
             </span>
           )}
 
-          {mentions > 0 ? (
+          {mentions > 0 && badgeStyle !== "minimal" ? (
             <span className="count-pill count-pill-mention">
               {mentions > 99 ? "99+" : mentions}
             </span>
-          ) : unread ? (
+          ) : unread && badgeStyle !== "count-only" ? (
             <span className="dm-unread-dot" aria-hidden="true" />
           ) : null}
         </button>
@@ -352,7 +417,7 @@ export const Sidebar = memo(function Sidebar({
       .filter(
         (c) =>
           (c.kind === 0 || c.kind === 5) &&
-          (showHiddenChannels || c.can_view !== false)
+          ((showHiddenPlugin && showHiddenChannels) || c.can_view !== false)
       )
       .sort((a, b) => a.position - b.position);
 
@@ -413,6 +478,12 @@ export const Sidebar = memo(function Sidebar({
             if (e.button === 1) {
               e.preventDefault();
               onSelectChannel(channel.id, true);
+            }
+          }}
+          onContextMenu={(e) => {
+            if (onOpenChannelContextMenu) {
+              e.preventDefault();
+              onOpenChannelContextMenu(e, channel);
             }
           }}
           title={
@@ -571,102 +642,159 @@ export const Sidebar = memo(function Sidebar({
   }
 
   function renderHomeSidebar() {
+    const dmsList = favoritesPlugin ? unpinnedDms : regularDms;
+
     return (
       <div className="sidebar-scroll">
-        {/* Screenshot 3: Friends & Message Requests top navigation */}
-        <button
-          type="button"
-          className={
-            showingFriends
-              ? "home-nav-row home-nav-row-active"
-              : "home-nav-row"
+        {settings.layout.sidebarSectionOrder.map((sec) => {
+          if (sec === "friends") {
+            return (
+              <button
+                key="friends"
+                type="button"
+                data-edit-item="sidebar:friends"
+                className={
+                  showingFriends
+                    ? "home-nav-row home-nav-row-active"
+                    : "home-nav-row"
+                }
+                onClick={onSelectFriends}
+              >
+                <span className="home-nav-icon" aria-hidden="true">
+                  <IconUsers size={20} />
+                </span>
+                <span className="home-nav-label">Friends</span>
+                {pendingCount > 0 && (
+                  <span className="count-pill count-pill-mention count-pill-nav">
+                    {pendingCount > 99 ? "99+" : pendingCount}
+                  </span>
+                )}
+              </button>
+            );
           }
-          onClick={onSelectFriends}
-        >
-          <span className="home-nav-icon" aria-hidden="true">
-            <IconUsers size={20} />
-          </span>
-          <span className="home-nav-label">Friends</span>
-          {pendingCount > 0 && (
-            <span className="count-pill count-pill-mention count-pill-nav">
-              {pendingCount > 99 ? "99+" : pendingCount}
-            </span>
-          )}
-        </button>
 
-        <button
-          type="button"
-          className={
-            showingRequests
-              ? "home-nav-row home-nav-row-active"
-              : "home-nav-row"
+          if (sec === "requests") {
+            return (
+              <button
+                key="requests"
+                type="button"
+                data-edit-item="sidebar:requests"
+                className={
+                  showingRequests
+                    ? "home-nav-row home-nav-row-active"
+                    : "home-nav-row"
+                }
+                onClick={onSelectRequests}
+              >
+                <span className="home-nav-icon" aria-hidden="true">
+                  <IconMail size={20} />
+                </span>
+                <span className="home-nav-label">Message Requests</span>
+                {messageRequestCount > 0 && (
+                  <span className="count-pill count-pill-mention count-pill-nav">
+                    {messageRequestCount > 99 ? "99+" : messageRequestCount}
+                  </span>
+                )}
+              </button>
+            );
           }
-          onClick={onSelectRequests}
-        >
-          <span className="home-nav-icon" aria-hidden="true">
-            <IconMail size={20} />
-          </span>
-          <span className="home-nav-label">Message Requests</span>
-          {messageRequestCount > 0 && (
-            <span className="count-pill count-pill-mention count-pill-nav">
-              {messageRequestCount > 99 ? "99+" : messageRequestCount}
-            </span>
-          )}
-        </button>
 
-        {pinnedDms.length > 0 && (
-          <>
-            <div className="sidebar-section-header">
-              <span>PINNED — {pinnedDms.length}</span>
-            </div>
-            {pinnedDms.map((dm) => renderDmRow(dm, true))}
-          </>
-        )}
+          if (sec === "nitro") {
+            if (!settings.declutter.showNitroTab) return null;
+            return (
+              <button
+                key="nitro"
+                type="button"
+                data-edit-item="sidebar:nitro"
+                className={
+                  showingNitro
+                    ? "home-nav-row home-nav-row-nitro home-nav-row-active"
+                    : "home-nav-row home-nav-row-nitro"
+                }
+                onClick={onSelectNitro}
+              >
+                <span className="home-nav-icon" aria-hidden="true">
+                  <IconNitro size={19} />
+                </span>
+                <span className="home-nav-label">Nitro</span>
+              </button>
+            );
+          }
 
-        <div className="sidebar-section-header">
-          <span>DIRECT MESSAGES</span>
-          <button
-            type="button"
-            className="icon-btn"
-            onClick={onOpenGroupModal}
-            title="Create Group DM"
-            aria-label="Create Group DM"
-          >
-            +
-          </button>
-        </div>
-
-        {isInitialLoading ? (
-          <div className="sidebar-skeletons" aria-busy="true">
-            {Array.from({ length: 8 }).map((_, i) => (
-              <div key={i} className="skel-dm-row">
-                <span className="skel-circle" />
-                <span
-                  className={
-                    i % 2 === 0 ? "skel-line skel-w-60" : "skel-line skel-w-75"
-                  }
-                />
+          if (sec === "pinned") {
+            if (!favoritesPlugin || pinnedDms.length === 0) return null;
+            return (
+              <div key="pinned" data-edit-item="sidebar:pinned">
+                <div className="sidebar-section-header">
+                  <span>PINNED — {pinnedDms.length}</span>
+                </div>
+                {pinnedDms.map((dm) => renderDmRow(dm, true))}
               </div>
-            ))}
-          </div>
-        ) : unpinnedDms.length === 0 && pinnedDms.length === 0 ? (
-          <div className="sidebar-empty">
-            <span>No conversations yet</span>
-          </div>
-        ) : (
-          unpinnedDms.map((dm) => renderDmRow(dm, false))
-        )}
+            );
+          }
+
+          if (sec === "dms") {
+            return (
+              <div key="dms" data-edit-item="sidebar:dms">
+                <div className="sidebar-section-header">
+                  <span>DIRECT MESSAGES</span>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    onClick={onOpenGroupModal}
+                    title="Create Group DM"
+                    aria-label="Create Group DM"
+                  >
+                    +
+                  </button>
+                </div>
+
+                {isInitialLoading ? (
+                  <div className="sidebar-skeletons" aria-busy="true">
+                    {Array.from({ length: 8 }).map((_, i) => (
+                      <div key={i} className="skel-dm-row">
+                        <span className="skel-circle" />
+                        <span
+                          className={
+                            i % 2 === 0
+                              ? "skel-line skel-w-60"
+                              : "skel-line skel-w-75"
+                          }
+                        />
+                      </div>
+                    ))}
+                  </div>
+                ) : dmsList.length === 0 &&
+                  (!favoritesPlugin || pinnedDms.length === 0) ? (
+                  <div className="sidebar-empty">
+                    <span>No conversations yet</span>
+                  </div>
+                ) : (
+                  dmsList.map((dm) => renderDmRow(dm, false))
+                )}
+              </div>
+            );
+          }
+
+          return null;
+        })}
       </div>
     );
   }
 
-  const displayName = displayNameOf(currentUser);
+  const selfEff = resolveEffectiveUser(
+    currentUser,
+    profileOverrides,
+    localThemesEnabled
+  );
+  const displayName = selfEff.displayName;
   const handle = handleOf(currentUser);
   const otherAccounts = savedAccounts.filter((a) => a.id !== currentUser.id);
 
   return (
     <aside
       className="sidebar"
+      data-edit-zone="sidebar"
       aria-label={
         showingFavorites
           ? "Favorites"
@@ -698,7 +826,7 @@ export const Sidebar = memo(function Sidebar({
                 selectedGuild?.name
               )}
             </span>
-            {selectedGuild && hiddenCount > 0 && (
+            {selectedGuild && showHiddenPlugin && hiddenCount > 0 && (
               <button
                 type="button"
                 className={
@@ -731,13 +859,65 @@ export const Sidebar = memo(function Sidebar({
         ? renderServerChannels(selectedGuild)
         : renderHomeSidebar()}
 
-      <footer className="user-bar" ref={switcherRef}>
+      {settings.declutter.showUserPanel && (
+      <footer className="user-bar" data-edit-zone="user-panel" ref={switcherRef}>
         {switcherOpen && (
           <div
             className="account-switcher-popover"
             role="dialog"
-            aria-label="Account Switcher"
+            aria-label="Account & Status"
           >
+            <div className="switcher-section-label">STATUS</div>
+            <div className="status-mini-row">
+              {(
+                [
+                  { id: "online", label: "Online" },
+                  { id: "idle", label: "Idle" },
+                  { id: "dnd", label: "DND" },
+                  { id: "invisible", label: "Invis" },
+                ] as const
+              ).map((st) => (
+                <button
+                  key={st.id}
+                  type="button"
+                  className={
+                    ownStatus === st.id
+                      ? "status-mini-btn status-mini-btn-active"
+                      : "status-mini-btn"
+                  }
+                  onClick={() =>
+                    onQuickStatusChange(st.id, customStatusDraft.trim())
+                  }
+                >
+                  <span className={`status-dot-inline status-${st.id}`} />
+                  <span>{st.label}</span>
+                </button>
+              ))}
+            </div>
+            <form
+              className="status-custom-form"
+              onSubmit={(e) => {
+                e.preventDefault();
+                onQuickStatusChange(
+                  ownStatus || "online",
+                  customStatusDraft.trim()
+                );
+              }}
+            >
+              <input
+                type="text"
+                className="text-input status-custom-input"
+                value={customStatusDraft}
+                onChange={(e) => setCustomStatusDraft(e.target.value)}
+                placeholder="Set a custom status…"
+              />
+              <button type="submit" className="btn-subtle btn-compact">
+                Set
+              </button>
+            </form>
+
+            <div className="ctx-divider" />
+
             <div className="switcher-section-label">CURRENT ACCOUNT</div>
             <div className="switcher-current-row">
               <button
@@ -882,29 +1062,50 @@ export const Sidebar = memo(function Sidebar({
           type="button"
           className="user-bar-profile user-bar-trigger"
           onClick={() => setSwitcherOpen((prev) => !prev)}
-          title="Switch accounts or view profile"
+          title="Status, profile & account switcher"
           aria-expanded={switcherOpen}
         >
-          <span className="user-bar-avatar-wrap">
+          <span
+            className="user-bar-avatar-wrap"
+            style={
+              selfEff.avatarBorderColor
+                ? {
+                    borderRadius: "50%",
+                    boxShadow: `0 0 0 2px ${selfEff.avatarBorderColor}`,
+                  }
+                : undefined
+            }
+          >
             <img
               className="user-bar-avatar"
-              src={currentUser.avatar_url}
+              src={selfEff.avatarUrl}
               alt=""
             />
             <span
               className={`presence-dot ${
-                gatewayState === "connected"
-                  ? "presence-online"
-                  : gatewayState === "error"
+                gatewayState === "error"
                   ? "presence-dnd"
-                  : "presence-idle"
+                  : ownStatus === "dnd"
+                    ? "presence-dnd"
+                    : ownStatus === "idle"
+                      ? "presence-idle"
+                      : ownStatus === "invisible"
+                        ? "presence-offline"
+                        : "presence-online"
               }`}
-              title={`Gateway: ${gatewayState}`}
+              title={`Status: ${ownStatus || "online"} · Gateway: ${gatewayState}`}
             />
           </span>
           <div className="user-bar-identity">
-            <span className="user-bar-name">{displayName}</span>
-            <span className="user-bar-handle">{handle}</span>
+            <span
+              className="user-bar-name"
+              style={selfEff.nameColor ? { color: selfEff.nameColor } : undefined}
+            >
+              {displayName}
+            </span>
+            <span className="user-bar-handle">
+              {ownCustomStatus || handle}
+            </span>
           </div>
           <span className="user-bar-caret" aria-hidden="true">
             {switcherOpen ? "▾" : "▴"}
@@ -913,14 +1114,15 @@ export const Sidebar = memo(function Sidebar({
 
         <button
           type="button"
-          className="btn-ghost btn-ghost-sm"
-          onClick={onLogout}
-          disabled={isLoggingOut}
-          title="Sign out"
+          className="user-bar-gear-btn"
+          onClick={onOpenSettings}
+          title={`User Settings (${settings.keybinds.openSettings})`}
+          aria-label="User Settings"
         >
-          {isLoggingOut ? "…" : "Logout"}
+          <IconSettings size={17} />
         </button>
       </footer>
+      )}
     </aside>
   );
 });

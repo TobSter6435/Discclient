@@ -9,6 +9,8 @@ import {
   useState,
 } from "react";
 import {
+  AccountDetails,
+  ChannelSummary,
   CustomEmoji,
   DiscordUser,
   DmChannel,
@@ -18,7 +20,9 @@ import {
   GuildNotificationSettings,
   GuildSticker,
   GuildSummary,
+  LocalProfileOverride,
   Message,
+  ProfileOverridesMap,
   ReadStateEntry,
   ReadySnapshot,
   Relationship,
@@ -38,6 +42,8 @@ import {
   isSnowflakeNewer,
   leaveGuild,
   listSavedAccounts,
+  loadClientSettings,
+  loadProfileOverrides,
   loginWithToken,
   logout,
   onGatewayEvent,
@@ -45,7 +51,10 @@ import {
   prefetchChannelMessages,
   removeRelationship,
   removeSavedAccount,
+  resetProfileOverride,
+  saveClientSettings,
   saveGuildFolders,
+  saveProfileOverride,
   sendDesktopNotification,
   sendFriendRequest,
   sendMessage,
@@ -58,31 +67,80 @@ import {
   toggleFavoriteGif,
   updateGuildNickname,
   updateGuildSettings,
+  updateOwnStatus,
 } from "../lib/api";
+import {
+  ClientSettings,
+  DEFAULT_SETTINGS,
+  applySettingsToDocument,
+  isPluginOn,
+  mergeClientSettings,
+  resolveEffectiveUser,
+} from "../lib/settings";
 import { ChatView } from "./ChatView";
 import { FriendsView } from "./FriendsView";
-import { IconHash, IconMail, IconStar, IconUsers } from "./Icons";
+import {
+  IconCpu,
+  IconEdit,
+  IconHash,
+  IconMail,
+  IconNitro,
+  IconStar,
+  IconUsers,
+} from "./Icons";
+import { NitroJokePage } from "./NitroJokePage";
+import { CustomizeUserModal } from "./ProfileEditor";
+import { QuickSwitcher, SwitcherEntry } from "./QuickSwitcher";
 import { GuildUnreadState, ServerRail } from "./ServerRail";
+import { SettingsModal, SettingsTabId } from "./SettingsModal";
 import { Sidebar } from "./Sidebar";
 import {
   UserContextMenu,
   UserContextMenuState,
   UserProfileModal,
 } from "./UserProfileModal";
+import { VisualEditOverlay } from "./VisualEditOverlay";
 
 interface MainShellProps {
   user: DiscordUser;
   animateEntrance?: boolean;
   onLogout: () => void;
   onAccountSwitched: (user: DiscordUser) => void;
+  onUserUpdated?: (user: DiscordUser) => void;
 }
 
 type ActiveView =
   | { kind: "friends" }
   | { kind: "requests" }
   | { kind: "favorites" }
+  | { kind: "nitro" }
   | { kind: "dm"; channelId: string }
   | { kind: "guild"; guildId: string; channelId: string | null };
+
+function playSubtleChime() {
+  try {
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext })
+        .webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = "sine";
+    osc.frequency.setValueAtTime(660, ctx.currentTime);
+    osc.frequency.exponentialRampToValueAtTime(880, ctx.currentTime + 0.08);
+    gain.gain.setValueAtTime(0.06, ctx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 0.22);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start();
+    osc.stop(ctx.currentTime + 0.24);
+    window.setTimeout(() => void ctx.close(), 350);
+  } catch {
+    // Ignore audio context restrictions.
+  }
+}
 
 interface WorkspaceTab {
   id: string;
@@ -170,7 +228,119 @@ export function MainShell({
   animateEntrance = false,
   onLogout,
   onAccountSwitched,
+  onUserUpdated,
 }: MainShellProps) {
+  // v0.2.0: Persistent Client Settings, Local Profile Overrides, Status, HUD & Logger
+  const [settings, setSettings] = useState<ClientSettings>(DEFAULT_SETTINGS);
+  const [settingsLoaded, setSettingsLoaded] = useState(false);
+  const [profileOverrides, setProfileOverrides] = useState<ProfileOverridesMap>(
+    {}
+  );
+  const [settingsTab, setSettingsTab] = useState<SettingsTabId | null>(null);
+  const [visualEditMode, setVisualEditMode] = useState(false);
+  const [customizeUserTarget, setCustomizeUserTarget] =
+    useState<UserSummary | null>(null);
+  const [ownStatus, setOwnStatus] = useState<string>("online");
+  const [ownCustomStatus, setOwnCustomStatus] = useState<string>("");
+  const [gatewayPingMs, setGatewayPingMs] = useState<number | null>(null);
+  const [fps, setFps] = useState<number>(60);
+  const [deletedMessageIds, setDeletedMessageIds] = useState<
+    Record<string, boolean>
+  >({});
+  const [editedMessageHistory, setEditedMessageHistory] = useState<
+    Record<string, string[]>
+  >({});
+  const [channelMenu, setChannelMenu] = useState<{
+    x: number;
+    y: number;
+    channel: ChannelSummary;
+  } | null>(null);
+  const channelMenuRef = useRef<HTMLDivElement | null>(null);
+
+  const settingsRef = useRef<ClientSettings>(settings);
+  settingsRef.current = settings;
+  const ownStatusRef = useRef<string>(ownStatus);
+  ownStatusRef.current = ownStatus;
+
+  // Hydrate settings.json and overrides.json on mount.
+  useEffect(() => {
+    let cancelled = false;
+    void loadClientSettings()
+      .then((raw) => {
+        if (cancelled) return;
+        const merged = mergeClientSettings(raw);
+        setSettings(merged);
+        applySettingsToDocument(merged);
+        setSettingsLoaded(true);
+      })
+      .catch(() => {
+        if (!cancelled) {
+          applySettingsToDocument(DEFAULT_SETTINGS);
+          setSettingsLoaded(true);
+        }
+      });
+
+    void loadProfileOverrides()
+      .then((map) => {
+        if (!cancelled && map) setProfileOverrides(map);
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Apply settings live to document CSS variables and debounce-persist to AppData/settings.json.
+  useEffect(() => {
+    applySettingsToDocument(settings);
+    if (!settingsLoaded) return;
+    const timer = window.setTimeout(() => {
+      void saveClientSettings(settings).catch(() => {});
+    }, 220);
+    return () => window.clearTimeout(timer);
+  }, [settings, settingsLoaded]);
+
+  // Lightweight live FPS sampler — runs ONLY while Performance HUD plugin is enabled.
+  const perfHudEnabled = isPluginOn(settings, "performance_hud");
+  useEffect(() => {
+    if (!perfHudEnabled) return;
+    let rafId = 0;
+    let frames = 0;
+    let lastSample = performance.now();
+    const tick = (now: number) => {
+      frames += 1;
+      if (now - lastSample >= 750) {
+        setFps(Math.round((frames * 1000) / (now - lastSample)));
+        frames = 0;
+        lastSample = now;
+      }
+      rafId = window.requestAnimationFrame(tick);
+    };
+    rafId = window.requestAnimationFrame(tick);
+    return () => window.cancelAnimationFrame(rafId);
+  }, [perfHudEnabled]);
+
+  useEffect(() => {
+    if (!channelMenu) return;
+    function onDocDown(e: MouseEvent) {
+      if (
+        channelMenuRef.current &&
+        !channelMenuRef.current.contains(e.target as Node)
+      ) {
+        setChannelMenu(null);
+      }
+    }
+    function onKey(e: KeyboardEvent) {
+      if (e.key === "Escape") setChannelMenu(null);
+    }
+    document.addEventListener("mousedown", onDocDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDocDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [channelMenu]);
   const [guilds, setGuilds] = useState<GuildSummary[]>([]);
   const [guildFolders, setGuildFolders] = useState<GuildFolder[]>([]);
   const [privateChannels, setPrivateChannels] = useState<DmChannel[]>([]);
@@ -228,8 +398,6 @@ export function MainShell({
   const [quickOpen, setQuickOpen] = useState<null | { openInNewTab: boolean }>(
     null
   );
-  const [quickQuery, setQuickQuery] = useState("");
-  const [quickIndex, setQuickIndex] = useState(0);
 
   // Small inline modals for Note & Friend Nickname + floating action toast
   const [noteModal, setNoteModal] = useState<{
@@ -377,26 +545,85 @@ export function MainShell({
     [activeTabId]
   );
 
-  // Global browser-tab & quick-switcher shortcuts (Ctrl+K, Ctrl+T, Ctrl+W, Ctrl+Tab)
+  // Global shortcuts: Ctrl+, (Settings), Shift+Esc (Mark All Read), Ctrl+K, Ctrl+T, Ctrl+W, Ctrl+Tab
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
       const mod = e.ctrlKey || e.metaKey;
+      const browserTabsOn = isPluginOn(settingsRef.current, "browser_tabs");
+
+      if (mod && e.key === ",") {
+        e.preventDefault();
+        setVisualEditMode(false);
+        setSettingsTab((prev) => (prev ? null : "account"));
+        return;
+      }
+
+      if (mod && e.shiftKey && e.key.toLowerCase() === "e") {
+        e.preventDefault();
+        setSettingsTab(null);
+        setVisualEditMode((prev) => !prev);
+        return;
+      }
+
+      if (e.shiftKey && e.key === "Escape") {
+        e.preventDefault();
+        // Mark all unread channels in the active server (or all DMs) as read.
+        const currentView = activeTab.view;
+        if (currentView.kind === "guild") {
+          const g = guildsRef.current.find((x) => x.id === currentView.guildId);
+          if (g) {
+            for (const ch of g.channels) {
+              if ((ch.kind === 0 || ch.kind === 5) && ch.last_message_id) {
+                void ackMessage(ch.id, ch.last_message_id).catch(() => {});
+              }
+            }
+            setReadStates((prev) => {
+              const next = { ...prev };
+              for (const ch of g.channels) {
+                if (ch.last_message_id) {
+                  next[ch.id] = {
+                    channel_id: ch.id,
+                    last_message_id: ch.last_message_id,
+                    mention_count: 0,
+                  };
+                }
+              }
+              return next;
+            });
+            showToast(`Marked ${g.name} as read`);
+          }
+        } else {
+          setReadStates((prev) => {
+            const next = { ...prev };
+            for (const dm of privateChannels) {
+              if (dm.last_message_id) {
+                next[dm.id] = {
+                  channel_id: dm.id,
+                  last_message_id: dm.last_message_id,
+                  mention_count: 0,
+                };
+                void ackMessage(dm.id, dm.last_message_id).catch(() => {});
+              }
+            }
+            return next;
+          });
+          showToast("Marked all Direct Messages as read");
+        }
+        return;
+      }
+
       if (!mod) return;
       const key = e.key.toLowerCase();
       if (key === "k") {
         e.preventDefault();
-        setQuickQuery("");
-        setQuickIndex(0);
         setQuickOpen({ openInNewTab: false });
-      } else if (key === "t") {
+      } else if (key === "t" && browserTabsOn) {
         e.preventDefault();
-        setQuickQuery("");
-        setQuickIndex(0);
         setQuickOpen({ openInNewTab: true });
-      } else if (key === "w" && tabs.length > 1) {
+      } else if (key === "w" && browserTabsOn && tabs.length > 1) {
         e.preventDefault();
         closeTab(activeTabId);
-      } else if (e.key === "Tab" && tabs.length > 1) {
+      } else if (e.key === "Tab" && browserTabsOn && tabs.length > 1) {
         e.preventDefault();
         const idx = tabs.findIndex((t) => t.id === activeTabId);
         const step = e.shiftKey ? -1 : 1;
@@ -406,7 +633,7 @@ export function MainShell({
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [tabs, activeTabId, closeTab]);
+  }, [tabs, activeTab, activeTabId, closeTab, privateChannels, showToast]);
 
   useEffect(() => {
     void listSavedAccounts()
@@ -616,25 +843,35 @@ export function MainShell({
                 mutedGuildsRef.current.has(message.guild_id);
 
             if (isPinged && !isMutedTarget) {
-              const authorName = displayNameOf(message.author);
-              let notifTitle = authorName;
-              if (message.guild_id) {
-                const g = guildsRef.current.find(
-                  (x) => x.id === message.guild_id
-                );
-                const ch = g?.channels.find(
-                  (c) => c.id === message.channel_id
-                );
-                if (ch) notifTitle = `${authorName} in #${ch.name}`;
+              const notifPrefs = settingsRef.current.notifications;
+              const dndSuppressed =
+                notifPrefs.suppressWhenDnd && ownStatusRef.current === "dnd";
+              if (!dndSuppressed) {
+                if (notifPrefs.playSound) {
+                  playSubtleChime();
+                }
+                if (notifPrefs.desktopEnabled) {
+                  const authorName = displayNameOf(message.author);
+                  let notifTitle = authorName;
+                  if (message.guild_id) {
+                    const g = guildsRef.current.find(
+                      (x) => x.id === message.guild_id
+                    );
+                    const ch = g?.channels.find(
+                      (c) => c.id === message.channel_id
+                    );
+                    if (ch) notifTitle = `${authorName} in #${ch.name}`;
+                  }
+                  const notifBody =
+                    message.content.trim() ||
+                    (message.attachments.length > 0
+                      ? `Sent ${message.attachments[0].filename}`
+                      : "Sent a message");
+                  void sendDesktopNotification(notifTitle, notifBody).catch(
+                    () => {}
+                  );
+                }
               }
-              const notifBody =
-                message.content.trim() ||
-                (message.attachments.length > 0
-                  ? `Sent ${message.attachments[0].filename}`
-                  : "Sent a message");
-              void sendDesktopNotification(notifTitle, notifBody).catch(
-                () => {}
-              );
             }
           }
         }
@@ -734,23 +971,34 @@ export function MainShell({
           setMessagesByChannel((prev) => {
             const list = prev[event.update.channel_id];
             if (!list) return prev;
+            const loggerOn = isPluginOn(settingsRef.current, "message_logger");
             return {
               ...prev,
-              [event.update.channel_id]: list.map((m) =>
-                m.id === event.update.id
-                  ? {
-                      ...m,
-                      content: event.update.content ?? m.content,
-                      edited_timestamp:
-                        event.update.edited_timestamp ?? m.edited_timestamp,
-                      embeds:
-                        event.update.embeds !== undefined &&
-                        event.update.embeds !== null
-                          ? event.update.embeds
-                          : m.embeds,
-                    }
-                  : m
-              ),
+              [event.update.channel_id]: list.map((m) => {
+                if (m.id !== event.update.id) return m;
+                if (
+                  loggerOn &&
+                  event.update.content &&
+                  event.update.content !== m.content &&
+                  m.content.trim().length > 0
+                ) {
+                  setEditedMessageHistory((hist) => ({
+                    ...hist,
+                    [m.id]: [...(hist[m.id] ?? []), m.content],
+                  }));
+                }
+                return {
+                  ...m,
+                  content: event.update.content ?? m.content,
+                  edited_timestamp:
+                    event.update.edited_timestamp ?? m.edited_timestamp,
+                  embeds:
+                    event.update.embeds !== undefined &&
+                    event.update.embeds !== null
+                      ? event.update.embeds
+                      : m.embeds,
+                };
+              }),
             };
           });
           break;
@@ -811,7 +1059,14 @@ export function MainShell({
           });
           break;
         case "message_delete":
-          removeMessage(event.channel_id, event.id);
+          if (isPluginOn(settingsRef.current, "message_logger")) {
+            setDeletedMessageIds((prev) => ({ ...prev, [event.id]: true }));
+          } else {
+            removeMessage(event.channel_id, event.id);
+          }
+          break;
+        case "ping":
+          setGatewayPingMs(event.ms);
           break;
         case "channel_create":
           if (event.dm) {
@@ -1056,6 +1311,64 @@ export function MainShell({
   const handleSelectFavorites = useCallback(() => {
     navigateView({ kind: "favorites" }, false);
   }, [navigateView]);
+
+  const handleSelectNitro = useCallback(() => {
+    navigateView({ kind: "nitro" }, false);
+  }, [navigateView]);
+
+  const handleSaveProfileOverride = useCallback(
+    async (targetUserId: string, ov: LocalProfileOverride) => {
+      const updated = await saveProfileOverride(targetUserId, ov);
+      setProfileOverrides(updated);
+      showToast("Saved local profile customization");
+    },
+    [showToast]
+  );
+
+  const handleResetProfileOverride = useCallback(
+    async (targetUserId: string) => {
+      const updated = await resetProfileOverride(targetUserId);
+      setProfileOverrides(updated);
+      showToast("Reset user to Discord default");
+    },
+    [showToast]
+  );
+
+  const handleQuickStatusChange = useCallback(
+    (nextStatus: string, customText: string) => {
+      setOwnStatus(nextStatus);
+      setOwnCustomStatus(customText);
+      void updateOwnStatus({
+        status: nextStatus,
+        customText: customText || null,
+      })
+        .then(() => showToast(`Status updated (${nextStatus})`))
+        .catch((err) => showToast(formatError(err)));
+    },
+    [showToast]
+  );
+
+  const handleSyncUserUpdated = useCallback(
+    (details: AccountDetails) => {
+      onUserUpdated?.({
+        ...user,
+        username: details.username,
+        discriminator: details.discriminator,
+        global_name: details.global_name,
+        avatar_url: details.avatar_url,
+      });
+    },
+    [onUserUpdated, user]
+  );
+
+  const handleOpenChannelContextMenu = useCallback(
+    (e: ReactMouseEvent, channel: ChannelSummary) => {
+      const x = Math.max(10, Math.min(e.clientX, window.innerWidth - 220));
+      const y = Math.max(10, Math.min(e.clientY, window.innerHeight - 200));
+      setChannelMenu({ x, y, channel });
+    },
+    []
+  );
 
   const handleOpenGroupModal = useCallback(() => {
     navigateView({ kind: "friends" }, false);
@@ -1676,97 +1989,42 @@ export function MainShell({
     void handleLogout();
   }, [handleLogout]);
 
-  // --- Quick Switcher Search Results ---
-
-  interface QuickItem {
-    key: string;
-    label: string;
-    sub: string;
-    iconUrl: string | null;
-    glyph: string;
-    action: (openInNewTab: boolean) => void;
-  }
-
-  const quickResults = useMemo<QuickItem[]>(() => {
-    if (!quickOpen) return [];
-    const q = quickQuery.trim().toLowerCase();
-    const out: QuickItem[] = [];
-
-    for (const dm of privateChannels) {
-      const title = formatDmTitle(dm);
-      const customNick =
-        dm.kind === 1 && dm.recipients[0]
-          ? prefs.friendNicknames[dm.recipients[0].id]
-          : undefined;
-      const label = customNick || title;
-      if (!q || label.toLowerCase().includes(q) || title.toLowerCase().includes(q)) {
-        out.push({
-          key: `dm-${dm.id}`,
-          label,
-          sub: dm.kind === 3 ? "Group DM" : "Direct Message",
-          iconUrl: getDmAvatar(dm),
-          glyph: "@",
-          action: (nt) => handleOpenDmChannel(dm, nt),
-        });
-      }
-      if (out.length >= 20) break;
-    }
-
+  const guildChannelsByGuildId = useMemo(() => {
+    const out: Record<string, ChannelSummary[]> = {};
     for (const g of guilds) {
-      if (!q || g.name.toLowerCase().includes(q)) {
-        out.push({
-          key: `g-${g.id}`,
-          label: g.name,
-          sub: "Server",
-          iconUrl: g.icon_url,
-          glyph: g.name.slice(0, 1).toUpperCase(),
-          action: (nt) => void handleSelectGuild(g.id, nt),
-        });
-      }
-      if (q) {
-        for (const ch of g.channels) {
-          if (
-            (ch.kind === 0 || ch.kind === 5) &&
-            ch.can_view !== false &&
-            ch.name.toLowerCase().includes(q)
-          ) {
-            out.push({
-              key: `ch-${ch.id}`,
-              label: `#${ch.name}`,
-              sub: g.name,
-              iconUrl: g.icon_url,
-              glyph: "#",
-              action: (nt) =>
-                navigateView(
-                  { kind: "guild", guildId: g.id, channelId: ch.id },
-                  nt
-                ),
-            });
-          }
-          if (out.length >= 24) break;
-        }
-      }
-      if (out.length >= 24) break;
+      out[g.id] = g.channels;
     }
+    return out;
+  }, [guilds]);
 
-    return out.slice(0, 18);
-  }, [
-    quickOpen,
-    quickQuery,
-    privateChannels,
-    prefs.friendNicknames,
-    guilds,
-    handleOpenDmChannel,
-    handleSelectGuild,
-    navigateView,
-  ]);
+  const handleQuickSwitcherSelect = useCallback(
+    (entry: SwitcherEntry, shiftNewTab: boolean) => {
+      const openNew = Boolean(quickOpen?.openInNewTab || shiftNewTab);
+      if (entry.kind === "dm") {
+        handleOpenDmChannel(entry.dm, openNew);
+      } else if (entry.kind === "guild") {
+        void handleSelectGuild(entry.guild.id, openNew);
+      } else {
+        navigateView(
+          {
+            kind: "guild",
+            guildId: entry.guild.id,
+            channelId: entry.channel.id,
+          },
+          openNew
+        );
+      }
+      setQuickOpen(null);
+    },
+    [quickOpen, handleOpenDmChannel, handleSelectGuild, navigateView]
+  );
 
   // --- Browser Tab Rendering Helpers ---
 
   function describeTab(tab: WorkspaceTab): {
     label: string;
     iconUrl: string | null;
-    iconKind: "friends" | "requests" | "favorites" | "dm" | "channel";
+    iconKind: "friends" | "requests" | "favorites" | "nitro" | "dm" | "channel";
     unread: boolean;
     mentions: number;
   } {
@@ -1794,6 +2052,15 @@ export function MainShell({
         label: "Favorites",
         iconUrl: null,
         iconKind: "favorites",
+        unread: false,
+        mentions: 0,
+      };
+    }
+    if (v.kind === "nitro") {
+      return {
+        label: "Nitro",
+        iconUrl: null,
+        iconKind: "nitro",
         unread: false,
         mentions: 0,
       };
@@ -1863,202 +2130,269 @@ export function MainShell({
   const favoritesCount =
     prefs.favoriteGuildIds.length + prefs.favoriteDmIds.length;
 
+  const localThemesOn = isPluginOn(settings, "local_profile_themes");
+  const browserTabsOn = isPluginOn(settings, "browser_tabs");
+  const favoritesPluginOn = isPluginOn(settings, "favorites_hub");
+  const showCopyId =
+    settings.advanced.developerMode || isPluginOn(settings, "quick_id_copy");
+
   const activeDmCustomTitle = activeDm
-    ? (activeDm.kind === 1 &&
-        activeDm.recipients[0] &&
-        prefs.friendNicknames[activeDm.recipients[0].id]) ||
-      formatDmTitle(activeDm)
+    ? (() => {
+        if (activeDm.kind === 1 && activeDm.recipients[0]) {
+          const eff = resolveEffectiveUser(
+            activeDm.recipients[0],
+            profileOverrides,
+            localThemesOn
+          );
+          if (eff.override?.displayName) return eff.displayName;
+          if (prefs.friendNicknames[activeDm.recipients[0].id]) {
+            return prefs.friendNicknames[activeDm.recipients[0].id];
+          }
+        }
+        return formatDmTitle(activeDm);
+      })()
     : "";
 
-  const userMenuDm = userMenu?.dmChannelId
-    ? privateChannels.find((d) => d.id === userMenu.dmChannelId) ?? null
-    : null;
-  const userMenuDmUnread = userMenuDm
-    ? (readStates[userMenuDm.id]?.mention_count ?? 0) > 0 ||
-      isSnowflakeNewer(
-        userMenuDm.last_message_id,
-        readStates[userMenuDm.id]?.last_message_id
-      )
-    : false;
+  const wallpaper = settings.theme.wallpaper;
+  const hasWallpaper = Boolean(
+    wallpaper.url.trim() || wallpaper.gradient.trim()
+  );
+
+  const shellClass = [
+    "app-shell",
+    animateEntrance ? "shell-inflate" : "",
+    settings.layout.serverRailSide === "right" ? "app-shell-rail-right" : "",
+    hasWallpaper ? "app-shell-has-wallpaper" : "",
+    visualEditMode ? "app-shell-visual-edit" : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
 
   return (
-    <div className={animateEntrance ? "app-shell shell-inflate" : "app-shell"}>
-      <ServerRail
-        guilds={guilds}
-        guildFolders={guildFolders}
-        selectedGuildId={selectedGuildId}
-        showingFavorites={view.kind === "favorites"}
-        favoritesCount={favoritesCount}
-        favoriteGuildIds={favoriteGuildIds}
-        pendingCount={pendingIncomingCount + dmMentionCount}
-        loading={isInitialLoading}
-        mutedGuildIds={mutedGuildIds}
-        guildSettings={guildSettings}
-        showAllChannels={showHiddenChannels}
-        unreadByGuild={unreadByGuild}
-        onSelectHome={handleSelectHome}
-        onSelectFavorites={handleSelectFavorites}
-        onSelectGuild={handleSelectGuildSync}
-        onToggleFavoriteGuild={handleToggleFavoriteGuild}
-        onUpdateGuildSettings={handleUpdateGuildSettings}
-        onToggleShowAllChannels={handleToggleShowHidden}
-        onInviteToGuild={handleInviteToGuild}
-        onEditServerNickname={handleEditServerNickname}
-        onLeaveGuild={handleLeaveGuild}
-        onUpdateFolders={handleUpdateFolders}
-        onMarkGuildRead={handleMarkGuildRead}
-        onMarkFolderRead={handleMarkFolderRead}
-        onMuteFolder={handleMuteFolder}
-        onNotify={showToast}
-      />
+    <div className={shellClass}>
+      {hasWallpaper && (
+        <div
+          className="app-wallpaper"
+          aria-hidden="true"
+          style={{
+            backgroundImage: wallpaper.url.trim()
+              ? `url(${wallpaper.url.trim()})`
+              : wallpaper.gradient.trim(),
+            opacity: wallpaper.opacity,
+            filter: `blur(${wallpaper.blur}px) brightness(${wallpaper.brightness})`,
+          }}
+        />
+      )}
 
-      <Sidebar
-        currentUser={user}
-        selectedGuild={selectedGuild}
-        showingFavorites={view.kind === "favorites"}
-        showingRequests={view.kind === "requests"}
-        guilds={guilds}
-        favoriteGuildIds={favoriteGuildIds}
-        favoriteDmIds={favoriteDmIds}
-        pinnedDmIds={prefs.pinnedDmIds}
-        friendNicknames={prefs.friendNicknames}
-        channelsLoading={
-          selectedGuildId !== null && loadingGuildId === selectedGuildId
-        }
-        isInitialLoading={isInitialLoading}
-        showHiddenChannels={showHiddenChannels}
-        privateChannels={privateChannels}
-        messageRequestCount={messageRequests.length}
-        presences={presences}
-        readStates={readStates}
-        mutedGuildIds={mutedGuildIds}
-        activeChannelId={activeChannelId}
-        showingFriends={view.kind === "friends"}
-        pendingCount={pendingIncomingCount}
-        gatewayState={gatewayState}
-        isLoggingOut={isLoggingOut}
-        savedAccounts={savedAccounts}
-        switchingAccountId={switchingAccountId}
-        onSelectFriends={handleSelectHome}
-        onSelectRequests={handleSelectRequests}
-        onOpenQuickSwitcher={() => {
-          setQuickQuery("");
-          setQuickIndex(0);
-          setQuickOpen({ openInNewTab: false });
-        }}
-        onSelectChannel={handleSelectChannel}
-        onSelectGuild={handleSelectGuildSync}
-        onToggleShowHidden={handleToggleShowHidden}
-        onToggleFavoriteGuild={handleToggleFavoriteGuild}
-        onToggleFavoriteDm={handleToggleFavoriteDm}
-        onOpenGroupModal={handleOpenGroupModal}
-        onLogout={handleLogoutSync}
-        onSwitchAccount={(id) => void handleSwitchAccount(id)}
-        onAddAccount={handleAddAccount}
-        onAddAccountToken={handleAddAccountToken}
-        onRemoveSavedAccount={handleRemoveSavedAccount}
-        onOpenUserProfile={handleOpenUserProfile}
-        onOpenDmContextMenu={handleOpenDmContextMenu}
-      />
+      {settings.declutter.showServerList && (
+        <ServerRail
+          guilds={guilds}
+          guildFolders={guildFolders}
+          selectedGuildId={selectedGuildId}
+          showingFavorites={view.kind === "favorites"}
+          favoritesCount={favoritesCount}
+          favoriteGuildIds={favoriteGuildIds}
+          pendingCount={pendingIncomingCount + dmMentionCount}
+          loading={isInitialLoading}
+          mutedGuildIds={mutedGuildIds}
+          guildSettings={guildSettings}
+          showAllChannels={showHiddenChannels}
+          showFavoritesTab={favoritesPluginOn}
+          showBrowserTabs={browserTabsOn}
+          showCopyId={showCopyId}
+          unreadByGuild={unreadByGuild}
+          onSelectHome={handleSelectHome}
+          onSelectFavorites={handleSelectFavorites}
+          onSelectGuild={handleSelectGuildSync}
+          onToggleFavoriteGuild={handleToggleFavoriteGuild}
+          onUpdateGuildSettings={handleUpdateGuildSettings}
+          onToggleShowAllChannels={handleToggleShowHidden}
+          onInviteToGuild={handleInviteToGuild}
+          onEditServerNickname={handleEditServerNickname}
+          onLeaveGuild={handleLeaveGuild}
+          onUpdateFolders={handleUpdateFolders}
+          onMarkGuildRead={handleMarkGuildRead}
+          onMarkFolderRead={handleMarkFolderRead}
+          onMuteFolder={handleMuteFolder}
+          onNotify={showToast}
+        />
+      )}
+
+      {settings.declutter.showChannelList && (
+        <Sidebar
+          currentUser={user}
+          settings={settings}
+          profileOverrides={profileOverrides}
+          ownStatus={ownStatus}
+          ownCustomStatus={ownCustomStatus}
+          selectedGuild={selectedGuild}
+          showingFavorites={view.kind === "favorites"}
+          showingRequests={view.kind === "requests"}
+          showingNitro={view.kind === "nitro"}
+          guilds={guilds}
+          favoriteGuildIds={favoriteGuildIds}
+          favoriteDmIds={favoriteDmIds}
+          pinnedDmIds={prefs.pinnedDmIds}
+          friendNicknames={prefs.friendNicknames}
+          channelsLoading={
+            selectedGuildId !== null && loadingGuildId === selectedGuildId
+          }
+          isInitialLoading={isInitialLoading}
+          showHiddenChannels={showHiddenChannels}
+          privateChannels={privateChannels}
+          messageRequestCount={messageRequests.length}
+          presences={presences}
+          readStates={readStates}
+          mutedGuildIds={mutedGuildIds}
+          activeChannelId={activeChannelId}
+          showingFriends={view.kind === "friends"}
+          pendingCount={pendingIncomingCount}
+          gatewayState={gatewayState}
+          isLoggingOut={isLoggingOut}
+          savedAccounts={savedAccounts}
+          switchingAccountId={switchingAccountId}
+          onSelectFriends={handleSelectHome}
+          onSelectRequests={handleSelectRequests}
+          onSelectNitro={handleSelectNitro}
+          onOpenSettings={() => setSettingsTab("account")}
+          onQuickStatusChange={handleQuickStatusChange}
+          onOpenQuickSwitcher={() => setQuickOpen({ openInNewTab: false })}
+          onSelectChannel={handleSelectChannel}
+          onSelectGuild={handleSelectGuildSync}
+          onToggleShowHidden={handleToggleShowHidden}
+          onToggleFavoriteGuild={handleToggleFavoriteGuild}
+          onToggleFavoriteDm={handleToggleFavoriteDm}
+          onOpenGroupModal={handleOpenGroupModal}
+          onLogout={handleLogoutSync}
+          onSwitchAccount={(id) => void handleSwitchAccount(id)}
+          onAddAccount={handleAddAccount}
+          onAddAccountToken={handleAddAccountToken}
+          onRemoveSavedAccount={handleRemoveSavedAccount}
+          onOpenUserProfile={handleOpenUserProfile}
+          onOpenDmContextMenu={handleOpenDmContextMenu}
+          onOpenChannelContextMenu={handleOpenChannelContextMenu}
+        />
+      )}
 
       <div className="content-column">
         {/* Browser-style Workspace Tab Bar */}
-        <div className="browser-tabbar" role="tablist" aria-label="Open tabs">
-          <div className="browser-tabs-scroll">
-            {tabs.map((tab) => {
-              const meta = describeTab(tab);
-              const isActive = tab.id === activeTabId;
-              return (
-                <div
-                  key={tab.id}
-                  role="tab"
-                  aria-selected={isActive}
-                  tabIndex={0}
-                  draggable
-                  onDragStart={() => setDraggingTabId(tab.id)}
-                  onDragOver={(e) => e.preventDefault()}
-                  onDrop={(e) => handleTabDrop(e, tab.id)}
-                  onDragEnd={() => setDraggingTabId(null)}
-                  className={
-                    isActive
-                      ? "browser-tab browser-tab-active"
-                      : "browser-tab"
-                  }
-                  onClick={() => setActiveTabId(tab.id)}
-                  onAuxClick={(e) => {
-                    if (e.button === 1 && tabs.length > 1) {
-                      e.preventDefault();
-                      closeTab(tab.id);
-                    }
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" || e.key === " ") {
-                      e.preventDefault();
-                      setActiveTabId(tab.id);
-                    }
-                  }}
-                  title={meta.label}
-                >
-                  {meta.iconUrl ? (
-                    <img
-                      className="browser-tab-icon"
-                      src={meta.iconUrl}
-                      alt=""
-                    />
-                  ) : (
-                    <span className="browser-tab-glyph" aria-hidden="true">
-                      {meta.iconKind === "friends" ? (
-                        <IconUsers size={13} />
-                      ) : meta.iconKind === "requests" ? (
-                        <IconMail size={13} />
-                      ) : meta.iconKind === "favorites" ? (
-                        <IconStar size={13} filled />
-                      ) : meta.iconKind === "channel" ? (
-                        <IconHash size={13} />
-                      ) : (
-                        "@"
-                      )}
-                    </span>
-                  )}
-                  <span className="browser-tab-title">{meta.label}</span>
-                  {meta.mentions > 0 ? (
-                    <span className="browser-tab-badge">
-                      {meta.mentions > 99 ? "99+" : meta.mentions}
-                    </span>
-                  ) : meta.unread ? (
-                    <span className="browser-tab-dot" aria-hidden="true" />
-                  ) : null}
-                  {tabs.length > 1 && (
-                    <button
-                      type="button"
-                      className="browser-tab-close"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        closeTab(tab.id);
-                      }}
-                      aria-label={`Close ${meta.label} tab`}
-                    >
-                      ×
-                    </button>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-          <button
-            type="button"
-            className="browser-tab-new"
-            onClick={() => {
-              setQuickQuery("");
-              setQuickIndex(0);
-              setQuickOpen({ openInNewTab: true });
-            }}
-            title="New Tab (Ctrl+T)"
-            aria-label="Open new tab"
+        {browserTabsOn && (
+          <div
+            className="browser-tabbar"
+            data-edit-zone="tabbar"
+            role="tablist"
+            aria-label="Open tabs"
           >
-            +
-          </button>
-        </div>
+            <div className="browser-tabs-scroll">
+              {tabs.map((tab) => {
+                const meta = describeTab(tab);
+                const isActive = tab.id === activeTabId;
+                return (
+                  <div
+                    key={tab.id}
+                    role="tab"
+                    aria-selected={isActive}
+                    tabIndex={0}
+                    draggable
+                    onDragStart={() => setDraggingTabId(tab.id)}
+                    onDragOver={(e) => e.preventDefault()}
+                    onDrop={(e) => handleTabDrop(e, tab.id)}
+                    onDragEnd={() => setDraggingTabId(null)}
+                    className={
+                      isActive
+                        ? "browser-tab browser-tab-active"
+                        : "browser-tab"
+                    }
+                    onClick={() => setActiveTabId(tab.id)}
+                    onAuxClick={(e) => {
+                      if (e.button === 1 && tabs.length > 1) {
+                        e.preventDefault();
+                        closeTab(tab.id);
+                      }
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        setActiveTabId(tab.id);
+                      }
+                    }}
+                    title={meta.label}
+                  >
+                    {meta.iconUrl ? (
+                      <img
+                        className="browser-tab-icon"
+                        src={meta.iconUrl}
+                        alt=""
+                      />
+                    ) : (
+                      <span className="browser-tab-glyph" aria-hidden="true">
+                        {meta.iconKind === "friends" ? (
+                          <IconUsers size={13} />
+                        ) : meta.iconKind === "requests" ? (
+                          <IconMail size={13} />
+                        ) : meta.iconKind === "favorites" ? (
+                          <IconStar size={13} filled />
+                        ) : meta.iconKind === "nitro" ? (
+                          <IconNitro size={13} />
+                        ) : meta.iconKind === "channel" ? (
+                          <IconHash size={13} />
+                        ) : (
+                          "@"
+                        )}
+                      </span>
+                    )}
+                    <span className="browser-tab-title">{meta.label}</span>
+                    {meta.mentions > 0 ? (
+                      <span className="browser-tab-badge">
+                        {meta.mentions > 99 ? "99+" : meta.mentions}
+                      </span>
+                    ) : meta.unread ? (
+                      <span className="browser-tab-dot" aria-hidden="true" />
+                    ) : null}
+                    {tabs.length > 1 && (
+                      <button
+                        type="button"
+                        className="browser-tab-close"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          closeTab(tab.id);
+                        }}
+                        aria-label={`Close ${meta.label} tab`}
+                      >
+                        ×
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+            <button
+              type="button"
+              className="browser-tab-new"
+              onClick={() => setQuickOpen({ openInNewTab: true })}
+              title="New Tab (Ctrl+T)"
+              aria-label="Open new tab"
+            >
+              +
+            </button>
+            <button
+              type="button"
+              className={
+                visualEditMode
+                  ? "browser-tab-new browser-tab-edit-active"
+                  : "browser-tab-new"
+              }
+              onClick={() => {
+                setSettingsTab(null);
+                setVisualEditMode((prev) => !prev);
+              }}
+              title="Toggle Live Visual Edit Mode (Ctrl+Shift+E)"
+              aria-label="Toggle Live Visual Edit Mode"
+            >
+              <IconEdit size={13} />
+            </button>
+          </div>
+        )}
 
         {gatewayError && (
           <div className="gateway-banner" role="status">
@@ -2255,10 +2589,20 @@ export function MainShell({
               )}
             </div>
           </section>
+        ) : view.kind === "nitro" ? (
+          <NitroJokePage
+            onOpenAppearance={() => setSettingsTab("appearance")}
+            onOpenProfile={() => setSettingsTab("profile")}
+            onOpenDeclutter={() => setSettingsTab("layout")}
+          />
         ) : activeDm ? (
           <ChatView
             channelId={activeDm.id}
             guildId={null}
+            settings={settings}
+            profileOverrides={profileOverrides}
+            deletedMessageIds={deletedMessageIds}
+            editedMessageHistory={editedMessageHistory}
             title={activeDmCustomTitle}
             subtitle={
               activeDm.kind === 3
@@ -2295,12 +2639,17 @@ export function MainShell({
             onRemoveMessage={removeMessage}
             onOpenUserProfile={handleOpenUserProfile}
             onOpenUserMenu={handleOpenUserMenu}
+            onCustomizeUserLocally={setCustomizeUserTarget}
             onNotify={showToast}
           />
         ) : activeGuildChannel ? (
           <ChatView
             channelId={activeGuildChannel.id}
             guildId={selectedGuild?.id ?? null}
+            settings={settings}
+            profileOverrides={profileOverrides}
+            deletedMessageIds={deletedMessageIds}
+            editedMessageHistory={editedMessageHistory}
             title={activeGuildChannel.name}
             subtitle={activeGuildChannel.topic}
             isChannelHash={true}
@@ -2330,6 +2679,7 @@ export function MainShell({
             onRemoveMessage={removeMessage}
             onOpenUserProfile={handleOpenUserProfile}
             onOpenUserMenu={handleOpenUserMenu}
+            onCustomizeUserLocally={setCustomizeUserTarget}
             onNotify={showToast}
           />
         ) : (
@@ -2350,86 +2700,15 @@ export function MainShell({
 
       {/* Quick Switcher ("Find or start a conversation" / Ctrl+K / Ctrl+T) */}
       {quickOpen && (
-        <div
-          className="modal-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-label="Quick Switcher"
-          onClick={() => setQuickOpen(null)}
-        >
-          <div
-            className="modal-sheet quick-switcher-sheet"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <input
-              type="search"
-              className="text-input quick-switcher-input"
-              value={quickQuery}
-              onChange={(e) => {
-                setQuickQuery(e.target.value);
-                setQuickIndex(0);
-              }}
-              onKeyDown={(e) => {
-                if (e.key === "Escape") {
-                  setQuickOpen(null);
-                } else if (e.key === "ArrowDown" && quickResults.length > 0) {
-                  e.preventDefault();
-                  setQuickIndex((i) => (i + 1) % quickResults.length);
-                } else if (e.key === "ArrowUp" && quickResults.length > 0) {
-                  e.preventDefault();
-                  setQuickIndex(
-                    (i) => (i - 1 + quickResults.length) % quickResults.length
-                  );
-                } else if (e.key === "Enter" && quickResults[quickIndex]) {
-                  e.preventDefault();
-                  const openNew =
-                    quickOpen.openInNewTab || e.ctrlKey || e.shiftKey;
-                  quickResults[quickIndex].action(openNew);
-                  setQuickOpen(null);
-                }
-              }}
-              placeholder={
-                quickOpen.openInNewTab
-                  ? "Open in a new tab: type a DM, server, or channel…"
-                  : "Where would you like to go? (Shift+Enter for new tab)"
-              }
-              autoFocus
-            />
-
-            <div className="quick-switcher-list">
-              {quickResults.length === 0 ? (
-                <div className="sidebar-empty">No matches found</div>
-              ) : (
-                quickResults.map((item, idx) => (
-                  <button
-                    key={item.key}
-                    type="button"
-                    className={
-                      idx === quickIndex
-                        ? "quick-row quick-row-active"
-                        : "quick-row"
-                    }
-                    onMouseEnter={() => setQuickIndex(idx)}
-                    onClick={(e) => {
-                      item.action(
-                        quickOpen.openInNewTab || e.ctrlKey || e.metaKey
-                      );
-                      setQuickOpen(null);
-                    }}
-                  >
-                    {item.iconUrl ? (
-                      <img className="dm-avatar" src={item.iconUrl} alt="" />
-                    ) : (
-                      <span className="dm-avatar-fallback">{item.glyph}</span>
-                    )}
-                    <span className="quick-row-label">{item.label}</span>
-                    <span className="quick-row-sub">{item.sub}</span>
-                  </button>
-                ))
-              )}
-            </div>
-          </div>
-        </div>
+        <QuickSwitcher
+          dms={privateChannels}
+          guilds={guilds}
+          guildChannels={guildChannelsByGuildId}
+          profileOverrides={profileOverrides}
+          localThemesEnabled={localThemesOn}
+          onSelect={handleQuickSwitcherSelect}
+          onClose={() => setQuickOpen(null)}
+        />
       )}
 
       {/* User Note Modal */}
@@ -2575,6 +2854,10 @@ export function MainShell({
           }
           note={notes[profileTarget.user.id] ?? ""}
           friendNickname={prefs.friendNicknames[profileTarget.user.id]}
+          profileOverrides={profileOverrides}
+          localThemesEnabled={localThemesOn}
+          showCopyId={showCopyId}
+          onCustomizeLocally={setCustomizeUserTarget}
           onSaveNote={handleSaveNote}
           onClose={() => setProfileTarget(null)}
           onMessageUser={(uid) => void handleMessageUserById(uid)}
@@ -2605,13 +2888,27 @@ export function MainShell({
               ? favoriteDmIds.has(userMenu.dmChannelId)
               : false
           }
-          isUnreadDm={userMenuDmUnread}
+          isUnreadDm={(() => {
+            const dm = userMenu.dmChannelId
+              ? privateChannels.find((d) => d.id === userMenu.dmChannelId)
+              : null;
+            if (!dm) return false;
+            return (
+              (readStates[dm.id]?.mention_count ?? 0) > 0 ||
+              isSnowflakeNewer(
+                dm.last_message_id,
+                readStates[dm.id]?.last_message_id
+              )
+            );
+          })()}
           isMutedDm={
             userMenu.dmChannelId ? mutedDmIds.has(userMenu.dmChannelId) : false
           }
           isIgnoredUser={
             userMenu.user ? ignoredUserIds.has(userMenu.user.id) : false
           }
+          showCopyId={showCopyId}
+          onCustomizeLocally={setCustomizeUserTarget}
           onClose={() => setUserMenu(null)}
           onMarkDmRead={(chId) => {
             const dm = privateChannels.find((d) => d.id === chId);
@@ -2619,11 +2916,15 @@ export function MainShell({
             showToast("Marked as read");
           }}
           onTogglePinDm={handleTogglePinDm}
-          onOpenDmInNewTab={(chId) => handleSelectChannel(chId, true)}
+          onOpenDmInNewTab={
+            browserTabsOn
+              ? (chId) => handleSelectChannel(chId, true)
+              : undefined
+          }
           onViewProfile={handleOpenUserProfile}
           onMessageUser={(uid) => void handleMessageUserById(uid)}
           onStartCallNotice={(name) =>
-            showToast(`Voice/video calls with ${name} are coming in v0.4.`)
+            showToast(`Voice/video calls with ${name} are planned for a future update.`)
           }
           onEditNote={(u) =>
             setNoteModal({ user: u, draft: notes[u.id] ?? "", busy: false })
@@ -2642,9 +2943,156 @@ export function MainShell({
           onToggleIgnoreUser={handleToggleIgnoreUser}
           onBlockUser={handleBlockUser}
           onToggleMuteDm={handleToggleMuteDm}
-          onToggleFavoriteDm={handleToggleFavoriteDm}
+          onToggleFavoriteDm={favoritesPluginOn ? handleToggleFavoriteDm : undefined}
           onNotify={showToast}
         />
+      )}
+
+      {/* Channel Right-Click Context Menu */}
+      {channelMenu && (
+        <div
+          ref={channelMenuRef}
+          className="ctx-menu ctx-menu-discord"
+          style={{ left: channelMenu.x, top: channelMenu.y }}
+          role="menu"
+          aria-label={`Channel #${channelMenu.channel.name}`}
+        >
+          <button
+            type="button"
+            role="menuitem"
+            className="ctx-item"
+            onClick={() => {
+              markChannelRead(
+                channelMenu.channel.id,
+                channelMenu.channel.last_message_id
+              );
+              showToast(`Marked #${channelMenu.channel.name} as read`);
+              setChannelMenu(null);
+            }}
+          >
+            Mark As Read
+          </button>
+          {browserTabsOn && (
+            <button
+              type="button"
+              role="menuitem"
+              className="ctx-item"
+              onClick={() => {
+                handleSelectChannel(channelMenu.channel.id, true);
+                setChannelMenu(null);
+              }}
+            >
+              Open in New Tab
+            </button>
+          )}
+          <button
+            type="button"
+            role="menuitem"
+            className="ctx-item"
+            onClick={() => {
+              const link = `https://discord.com/channels/${
+                channelMenu.channel.guild_id ?? selectedGuildId ?? "@me"
+              }/${channelMenu.channel.id}`;
+              void navigator.clipboard?.writeText(link);
+              showToast("Copied Channel Link");
+              setChannelMenu(null);
+            }}
+          >
+            Copy Channel Link
+          </button>
+          {showCopyId && (
+            <>
+              <div className="ctx-divider" />
+              <button
+                type="button"
+                role="menuitem"
+                className="ctx-item ctx-item-id"
+                onClick={() => {
+                  void navigator.clipboard?.writeText(channelMenu.channel.id);
+                  showToast("Copied Channel ID");
+                  setChannelMenu(null);
+                }}
+              >
+                <span className="ctx-id-badge" aria-hidden="true">
+                  ID
+                </span>
+                <span>Copy Channel ID</span>
+              </button>
+            </>
+          )}
+        </div>
+      )}
+
+      {/* Full-Screen Discord-Style Settings Menu */}
+      {settingsTab && (
+        <SettingsModal
+          initialTab={settingsTab}
+          currentUser={user}
+          ownStatus={ownStatus}
+          ownCustomStatus={ownCustomStatus}
+          settings={settings}
+          profileOverrides={profileOverrides}
+          onChangeSettings={setSettings}
+          onSyncUserUpdated={handleSyncUserUpdated}
+          onStatusUpdated={(st, custom) => {
+            setOwnStatus(st);
+            setOwnCustomStatus(custom);
+          }}
+          onSaveProfileOverride={handleSaveProfileOverride}
+          onResetProfileOverride={handleResetProfileOverride}
+          onLogout={handleLogout}
+          onOpenVisualEditor={() => {
+            setSettingsTab(null);
+            setVisualEditMode(true);
+            showToast("Entered Live Visual Edit Mode");
+          }}
+          onNotify={showToast}
+          onClose={() => setSettingsTab(null)}
+        />
+      )}
+
+      {/* Live Visual Edit Mode Overlay (directly on top of the real client) */}
+      {visualEditMode && (
+        <VisualEditOverlay
+          settings={settings}
+          onChangeSettings={setSettings}
+          onSaveAndExit={(latest) => {
+            setVisualEditMode(false);
+            void saveClientSettings(latest)
+              .then(() => showToast("Saved visual layout & theme"))
+              .catch((err) => showToast(formatError(err)));
+          }}
+          onNotify={showToast}
+        />
+      )}
+
+      {/* Layer C: Customize Any User Locally (Client-Side Only) */}
+      {customizeUserTarget && (
+        <CustomizeUserModal
+          user={customizeUserTarget}
+          existing={profileOverrides[customizeUserTarget.id] ?? null}
+          onSave={handleSaveProfileOverride}
+          onReset={handleResetProfileOverride}
+          onClose={() => setCustomizeUserTarget(null)}
+        />
+      )}
+
+      {/* Performance HUD Pill (toggled via Performance HUD plugin) */}
+      {perfHudEnabled && (
+        <div
+          className="perf-hud"
+          aria-label="Performance HUD"
+          title="Live FPS · Discord Gateway RTT · Cached Channels"
+        >
+          <IconCpu size={13} />
+          <span>{fps} FPS</span>
+          <span className="perf-hud-sep">&middot;</span>
+          <span>
+            {gatewayPingMs !== null ? `${gatewayPingMs} ms` : "… ms"}
+          </span>
+          <span className="perf-hud-sep">&middot;</span>
+          <span>{Object.keys(messagesByChannel).length} cached</span>
+        </div>
       )}
 
       {actionToast && (

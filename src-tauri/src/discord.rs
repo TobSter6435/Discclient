@@ -42,6 +42,41 @@ pub struct MutualGuild {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountDetails {
+    pub id: String,
+    pub username: String,
+    pub global_name: Option<String>,
+    pub discriminator: String,
+    pub avatar_url: String,
+    pub banner_url: Option<String>,
+    pub accent_color: Option<u32>,
+    pub bio: Option<String>,
+    pub pronouns: Option<String>,
+    pub email: Option<String>,
+    pub phone: Option<String>,
+    pub verified: bool,
+    pub mfa_enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuthSessionInfo {
+    pub id_hash: String,
+    pub os: String,
+    pub platform: String,
+    pub location: String,
+    pub approx_last_used_time: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserConnection {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub verified: bool,
+    pub visibility: u8,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserProfile {
     pub user: UserSummary,
     pub banner_url: Option<String>,
@@ -2798,6 +2833,353 @@ pub async fn send_sticker(
     .await?;
 
     parse_message(&json).ok_or_else(|| "Discord returned an unexpected message payload.".to_string())
+}
+
+// --- v0.2.0: Account Details, Profile Sync, Devices, Connections & Privacy ---
+
+pub async fn fetch_account_details(
+    client: &reqwest::Client,
+    token: &str,
+) -> Result<AccountDetails, String> {
+    let me = request_json(client, token, Method::GET, "/users/@me", None).await?;
+    let id = me
+        .get("id")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "Unexpected /users/@me payload.".to_string())?
+        .to_string();
+    let username = me
+        .get("username")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown")
+        .to_string();
+    let global_name = me
+        .get("global_name")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let discriminator = me
+        .get("discriminator")
+        .and_then(|v| v.as_str())
+        .unwrap_or("0")
+        .to_string();
+    let avatar_url = build_avatar_url(
+        &id,
+        &discriminator,
+        me.get("avatar").and_then(|v| v.as_str()),
+    );
+    let banner_url = build_banner_url(&id, me.get("banner").and_then(|v| v.as_str()));
+    let accent_color = me
+        .get("accent_color")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as u32);
+    let bio = me
+        .get("bio")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let pronouns = me
+        .get("pronouns")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let email = me
+        .get("email")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let phone = me
+        .get("phone")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let verified = me.get("verified").and_then(|v| v.as_bool()).unwrap_or(false);
+    let mfa_enabled = me
+        .get("mfa_enabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    Ok(AccountDetails {
+        id,
+        username,
+        global_name,
+        discriminator,
+        avatar_url,
+        banner_url,
+        accent_color,
+        bio,
+        pronouns,
+        email,
+        phone,
+        verified,
+        mfa_enabled,
+    })
+}
+
+pub async fn update_own_account(
+    client: &reqwest::Client,
+    token: &str,
+    global_name: Option<String>,
+    avatar_data_uri: Option<String>,
+    banner_data_uri: Option<String>,
+) -> Result<AccountDetails, String> {
+    let mut payload = serde_json::Map::new();
+    if let Some(gn) = global_name {
+        let trimmed = gn.trim();
+        payload.insert(
+            "global_name".to_string(),
+            if trimmed.is_empty() {
+                Value::Null
+            } else {
+                Value::String(trimmed.to_string())
+            },
+        );
+    }
+    if let Some(av) = avatar_data_uri {
+        payload.insert(
+            "avatar".to_string(),
+            if av.is_empty() {
+                Value::Null
+            } else {
+                Value::String(av)
+            },
+        );
+    }
+    if let Some(bn) = banner_data_uri {
+        payload.insert(
+            "banner".to_string(),
+            if bn.is_empty() {
+                Value::Null
+            } else {
+                Value::String(bn)
+            },
+        );
+    }
+
+    if !payload.is_empty() {
+        request_json(
+            client,
+            token,
+            Method::PATCH,
+            "/users/@me",
+            Some(Value::Object(payload)),
+        )
+        .await?;
+    }
+    fetch_account_details(client, token).await
+}
+
+pub async fn update_own_profile(
+    client: &reqwest::Client,
+    token: &str,
+    bio: Option<String>,
+    pronouns: Option<String>,
+    accent_color: Option<u32>,
+) -> Result<(), String> {
+    let mut payload = serde_json::Map::new();
+    if let Some(b) = bio {
+        payload.insert("bio".to_string(), Value::String(b));
+    }
+    if let Some(p) = pronouns {
+        payload.insert("pronouns".to_string(), Value::String(p));
+    }
+    if let Some(c) = accent_color {
+        payload.insert("accent_color".to_string(), Value::from(c));
+    }
+    if payload.is_empty() {
+        return Ok(());
+    }
+    if let Err(err) = request_json(
+        client,
+        token,
+        Method::PATCH,
+        "/users/@me/profile",
+        Some(Value::Object(payload.clone())),
+    )
+    .await
+    {
+        request_json(
+            client,
+            token,
+            Method::PATCH,
+            "/users/@me",
+            Some(Value::Object(payload)),
+        )
+        .await
+        .map_err(|_| err)?;
+    }
+    Ok(())
+}
+
+pub async fn update_own_status_rest(
+    client: &reqwest::Client,
+    token: &str,
+    status: &str,
+    custom_text: Option<&str>,
+    custom_emoji: Option<&str>,
+) -> Result<(), String> {
+    let custom_status = match custom_text.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(text) => serde_json::json!({
+            "text": text,
+            "emoji_name": custom_emoji.map(str::trim).filter(|s| !s.is_empty()),
+        }),
+        None => Value::Null,
+    };
+    let payload = serde_json::json!({
+        "status": status,
+        "custom_status": custom_status,
+    });
+    let _ = request_json(
+        client,
+        token,
+        Method::PATCH,
+        "/users/@me/settings",
+        Some(payload),
+    )
+    .await;
+    Ok(())
+}
+
+pub async fn fetch_auth_sessions(
+    client: &reqwest::Client,
+    token: &str,
+) -> Result<Vec<AuthSessionInfo>, String> {
+    let json = request_json(client, token, Method::GET, "/auth/sessions", None).await?;
+    let list = json
+        .get("user_sessions")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|s| {
+                    let id_hash = s.get("id_hash")?.as_str()?.to_string();
+                    let ci = s.get("client_info").unwrap_or(&Value::Null);
+                    let os = ci
+                        .get("os")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Unknown OS")
+                        .to_string();
+                    let platform = ci
+                        .get("platform")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Discord Client")
+                        .to_string();
+                    let location = ci
+                        .get("location")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Unknown location")
+                        .to_string();
+                    let approx_last_used_time = s
+                        .get("approx_last_used_time")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    Some(AuthSessionInfo {
+                        id_hash,
+                        os,
+                        platform,
+                        location,
+                        approx_last_used_time,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(list)
+}
+
+pub async fn revoke_auth_session(
+    client: &reqwest::Client,
+    token: &str,
+    session_id_hash: &str,
+) -> Result<(), String> {
+    request_json(
+        client,
+        token,
+        Method::POST,
+        "/auth/sessions/logout",
+        Some(serde_json::json!({
+            "session_id_hashes": [session_id_hash]
+        })),
+    )
+    .await?;
+    Ok(())
+}
+
+pub async fn fetch_user_connections(
+    client: &reqwest::Client,
+    token: &str,
+) -> Result<Vec<UserConnection>, String> {
+    let json = request_json(client, token, Method::GET, "/users/@me/connections", None).await?;
+    let list = json
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|c| {
+                    Some(UserConnection {
+                        id: c.get("id")?.as_str()?.to_string(),
+                        name: c
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        kind: c
+                            .get("type")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("account")
+                            .to_string(),
+                        verified: c.get("verified").and_then(|v| v.as_bool()).unwrap_or(false),
+                        visibility: c.get("visibility").and_then(|v| v.as_u64()).unwrap_or(0) as u8,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(list)
+}
+
+pub async fn update_privacy_settings(
+    client: &reqwest::Client,
+    token: &str,
+    explicit_content_filter: Option<u8>,
+    default_guilds_restricted: Option<bool>,
+    friend_source_all: Option<bool>,
+    friend_source_mutual_guilds: Option<bool>,
+    friend_source_mutual_friends: Option<bool>,
+) -> Result<(), String> {
+    let mut payload = serde_json::Map::new();
+    if let Some(f) = explicit_content_filter {
+        payload.insert("explicit_content_filter".to_string(), Value::from(f));
+    }
+    if let Some(r) = default_guilds_restricted {
+        payload.insert("default_guilds_restricted".to_string(), Value::Bool(r));
+    }
+    if friend_source_all.is_some()
+        || friend_source_mutual_guilds.is_some()
+        || friend_source_mutual_friends.is_some()
+    {
+        let mut fs = serde_json::Map::new();
+        if let Some(a) = friend_source_all {
+            fs.insert("all".to_string(), Value::Bool(a));
+        }
+        if let Some(mg) = friend_source_mutual_guilds {
+            fs.insert("mutual_guilds".to_string(), Value::Bool(mg));
+        }
+        if let Some(mf) = friend_source_mutual_friends {
+            fs.insert("mutual_friends".to_string(), Value::Bool(mf));
+        }
+        payload.insert("friend_source_flags".to_string(), Value::Object(fs));
+    }
+    if payload.is_empty() {
+        return Ok(());
+    }
+    request_json(
+        client,
+        token,
+        Method::PATCH,
+        "/users/@me/settings",
+        Some(Value::Object(payload)),
+    )
+    .await?;
+    Ok(())
 }
 
 fn encode_guild_folder_msg(folder: &GuildFolder) -> Vec<u8> {

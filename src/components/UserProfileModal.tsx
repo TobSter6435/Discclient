@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   GuildSummary,
+  ProfileOverridesMap,
   Relationship,
   UserActivity,
   UserProfile,
@@ -11,6 +12,7 @@ import {
   handleOf,
   snowflakeCreatedAt,
 } from "../lib/api";
+import { resolveEffectiveUser } from "../lib/settings";
 import { renderMessageContent } from "./ChatView";
 import { IconPin } from "./Icons";
 
@@ -72,6 +74,10 @@ interface UserProfileModalProps {
   relationship?: Relationship | null;
   note?: string;
   friendNickname?: string;
+  profileOverrides?: ProfileOverridesMap;
+  localThemesEnabled?: boolean;
+  showCopyId?: boolean;
+  onCustomizeLocally?: (user: UserSummary) => void;
   onSaveNote?: (userId: string, note: string) => void;
   onClose: () => void;
   onMessageUser: (userId: string) => void;
@@ -90,6 +96,10 @@ export function UserProfileModal({
   relationship,
   note = "",
   friendNickname,
+  profileOverrides = {},
+  localThemesEnabled = true,
+  showCopyId = true,
+  onCustomizeLocally,
   onSaveNote,
   onClose,
   onMessageUser,
@@ -143,6 +153,19 @@ export function UserProfileModal({
   const isSelf = resolvedUser.id === currentUserId;
   const isFriend = relationship?.kind === 1;
   const isPending = relationship?.kind === 3 || relationship?.kind === 4;
+  const eff = resolveEffectiveUser(
+    resolvedUser,
+    profileOverrides,
+    localThemesEnabled
+  );
+  const localOv = eff.override;
+  const effectiveBanner = localOv?.bannerUrl || profile?.banner_url || null;
+  const modalThemeStyle =
+    localOv?.themePrimary && localOv?.themeAccent
+      ? {
+          background: `linear-gradient(180deg, ${localOv.themePrimary} 0%, ${localOv.themeAccent}40 100%)`,
+        }
+      : undefined;
 
   const createdDate = useMemo(
     () => snowflakeCreatedAt(resolvedUser.id),
@@ -189,13 +212,14 @@ export function UserProfileModal({
     >
       <div
         className="profile-modal"
+        style={modalThemeStyle}
         onClick={(e) => e.stopPropagation()}
       >
         <div
           className="profile-banner"
           style={
-            profile?.banner_url
-              ? { backgroundImage: `url(${profile.banner_url})` }
+            effectiveBanner
+              ? { backgroundImage: `url(${effectiveBanner})` }
               : { backgroundColor: accentHex(profile?.accent_color) }
           }
         >
@@ -210,10 +234,17 @@ export function UserProfileModal({
         </div>
 
         <div className="profile-top-row">
-          <div className="profile-avatar-ring">
+          <div
+            className="profile-avatar-ring"
+            style={
+              eff.avatarBorderColor
+                ? { boxShadow: `0 0 0 3px ${eff.avatarBorderColor}` }
+                : undefined
+            }
+          >
             <img
               className="profile-avatar-lg"
-              src={resolvedUser.avatar_url}
+              src={eff.avatarUrl}
               alt=""
             />
             <span
@@ -256,26 +287,47 @@ export function UserProfileModal({
                 )}
               </>
             )}
-            <button
-              type="button"
-              className="btn-subtle btn-compact"
-              onClick={() => copyText("id", resolvedUser.id)}
-              title="Copy Discord User ID"
-            >
-              {copiedKey === "id" ? "Copied ID" : "Copy ID"}
-            </button>
+            {onCustomizeLocally && (
+              <button
+                type="button"
+                className="btn-subtle btn-compact"
+                onClick={() => {
+                  onClose();
+                  onCustomizeLocally(resolvedUser);
+                }}
+                title="Customize this user's appearance locally (client-side only)"
+              >
+                Customize Locally
+              </button>
+            )}
+            {showCopyId && (
+              <button
+                type="button"
+                className="btn-subtle btn-compact"
+                onClick={() => copyText("id", resolvedUser.id)}
+                title="Copy Discord User ID"
+              >
+                {copiedKey === "id" ? "Copied ID" : "Copy ID"}
+              </button>
+            )}
           </div>
         </div>
 
         <div className="profile-identity">
           <div className="profile-name-row">
-            <h2 className="profile-display-name">
-              {friendNickname || displayNameOf(resolvedUser)}
+            <h2
+              className="profile-display-name"
+              style={eff.nameColor ? { color: eff.nameColor } : undefined}
+            >
+              {localOv?.displayName || friendNickname || displayNameOf(resolvedUser)}
             </h2>
-            {friendNickname && (
+            {(localOv?.displayName || friendNickname) && (
               <span className="profile-rel-pill">
                 aka {displayNameOf(resolvedUser)}
               </span>
+            )}
+            {eff.customBadge && (
+              <span className="local-badge-chip">{eff.customBadge}</span>
             )}
             {profile?.badges && profile.badges.length > 0 && (
               <div className="profile-badges" aria-label="Badges">
@@ -374,9 +426,26 @@ export function UserProfileModal({
               {profile?.bio && (
                 <section className="profile-section">
                   <h3 className="profile-section-title">ABOUT ME</h3>
-                  <div className="profile-bio">
+                  <div
+                    className={
+                      localOv?.bioStyle === "mono"
+                        ? "profile-bio profile-bio-mono"
+                        : localOv?.bioStyle === "accent"
+                          ? "profile-bio profile-bio-accent"
+                          : "profile-bio"
+                    }
+                  >
                     {renderMessageContent(profile.bio, new Map())}
                   </div>
+                </section>
+              )}
+
+              {localOv?.localNote && (
+                <section className="profile-section">
+                  <h3 className="profile-section-title">
+                    LOCAL OVERRIDE NOTE
+                  </h3>
+                  <p className="profile-bio">{localOv.localNote}</p>
                 </section>
               )}
 
@@ -522,6 +591,8 @@ interface UserContextMenuProps {
   isUnreadDm?: boolean;
   isMutedDm?: boolean;
   isIgnoredUser?: boolean;
+  showCopyId?: boolean;
+  onCustomizeLocally?: (user: UserSummary) => void;
   onClose: () => void;
   onMarkDmRead?: (channelId: string) => void;
   onTogglePinDm?: (channelId: string) => void;
@@ -553,6 +624,8 @@ export function UserContextMenu({
   isUnreadDm = false,
   isMutedDm = false,
   isIgnoredUser = false,
+  showCopyId = true,
+  onCustomizeLocally,
   onClose,
   onMarkDmRead,
   onTogglePinDm,
@@ -690,6 +763,23 @@ export function UserContextMenu({
           >
             Profile
           </button>
+
+          {onCustomizeLocally && (
+            <button
+              type="button"
+              role="menuitem"
+              className="ctx-item"
+              onClick={() => {
+                onCustomizeLocally(user);
+                onClose();
+              }}
+            >
+              <span className="ctx-item-stack">
+                <span>Customize Locally</span>
+                <span className="ctx-item-hint">Client-side only</span>
+              </span>
+            </button>
+          )}
 
           {!isSelf && !dmId && (
             <button
@@ -934,34 +1024,38 @@ export function UserContextMenu({
         </>
       )}
 
-      <div className="ctx-divider" />
+      {showCopyId && (user || effectiveChannelId) && (
+        <>
+          <div className="ctx-divider" />
 
-      {user && (
-        <button
-          type="button"
-          role="menuitem"
-          className="ctx-item ctx-item-id"
-          onClick={() => copyAndClose(user.id, "User ID")}
-        >
-          <span className="ctx-id-badge" aria-hidden="true">
-            ID
-          </span>
-          <span>Copy User ID</span>
-        </button>
-      )}
+          {user && (
+            <button
+              type="button"
+              role="menuitem"
+              className="ctx-item ctx-item-id"
+              onClick={() => copyAndClose(user.id, "User ID")}
+            >
+              <span className="ctx-id-badge" aria-hidden="true">
+                ID
+              </span>
+              <span>Copy User ID</span>
+            </button>
+          )}
 
-      {effectiveChannelId && (
-        <button
-          type="button"
-          role="menuitem"
-          className="ctx-item ctx-item-id"
-          onClick={() => copyAndClose(effectiveChannelId, "Channel ID")}
-        >
-          <span className="ctx-id-badge" aria-hidden="true">
-            ID
-          </span>
-          <span>Copy Channel ID</span>
-        </button>
+          {effectiveChannelId && (
+            <button
+              type="button"
+              role="menuitem"
+              className="ctx-item ctx-item-id"
+              onClick={() => copyAndClose(effectiveChannelId, "Channel ID")}
+            >
+              <span className="ctx-id-badge" aria-hidden="true">
+                ID
+              </span>
+              <span>Copy Channel ID</span>
+            </button>
+          )}
+        </>
       )}
     </div>
   );

@@ -22,6 +22,7 @@ import {
   Message,
   MessageEmbed,
   MessageReaction,
+  ProfileOverridesMap,
   UploadFile,
   UserSummary,
   deleteMessage,
@@ -53,6 +54,12 @@ import {
   IconStar,
   IconUsers,
 } from "./Icons";
+import {
+  ClientSettings,
+  isPluginOn,
+  resolveEffectiveUser,
+} from "../lib/settings";
+import { formatExactTimestamp } from "../plugins/registry";
 import { LightboxImage, MediaLightbox } from "./MediaLightbox";
 import { MessageComposer } from "./MessageComposer";
 
@@ -60,11 +67,17 @@ export interface RenderLookupContext {
   userLookup: Map<string, string>;
   roleLookup?: Map<string, GuildRole>;
   channelLookup?: Map<string, string>;
+  showRoleColors?: boolean;
+  revealSpoilersOnHover?: boolean;
 }
 
 interface ChatViewProps {
   channelId: string;
   guildId: string | null;
+  settings: ClientSettings;
+  profileOverrides: ProfileOverridesMap;
+  deletedMessageIds?: Record<string, boolean>;
+  editedMessageHistory?: Record<string, string[]>;
   title: string;
   subtitle?: string | null;
   avatarUrl?: string | null;
@@ -102,6 +115,7 @@ interface ChatViewProps {
     guildId: string | null,
     canMention: boolean
   ) => void;
+  onCustomizeUserLocally?: (user: UserSummary) => void;
   onNotify?: (msg: string) => void;
 }
 
@@ -486,13 +500,19 @@ function ClipEmbedPlayer({
   );
 }
 
-function formatTimestamp(iso: string): string {
+function formatTimestamp(
+  iso: string,
+  use24Hour = false,
+  exact = false
+): string {
+  if (exact) return formatExactTimestamp(iso);
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return "";
   const now = new Date();
   const time = date.toLocaleTimeString([], {
     hour: "2-digit",
     minute: "2-digit",
+    hour12: !use24Hour,
   });
   const sameDay =
     date.getFullYear() === now.getFullYear() &&
@@ -512,10 +532,14 @@ function formatTimestamp(iso: string): string {
   return `${day}, ${time}`;
 }
 
-function formatShortTime(iso: string): string {
+function formatShortTime(iso: string, use24Hour = false): string {
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return "";
-  return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  return date.toLocaleTimeString([], {
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: !use24Hour,
+  });
 }
 
 function formatBytes(bytes: number): string {
@@ -590,13 +614,25 @@ function isDirectMediaUrl(url: string): "gif" | "video" | null {
   }
 }
 
-function SpoilerSpan({ text }: { text: string }) {
+function SpoilerSpan({
+  text,
+  revealOnHover = false,
+}: {
+  text: string;
+  revealOnHover?: boolean;
+}) {
   const [revealed, setRevealed] = useState(false);
   return (
     <span
       role="button"
       tabIndex={0}
-      className={revealed ? "msg-spoiler msg-spoiler-open" : "msg-spoiler"}
+      className={
+        revealed
+          ? "msg-spoiler msg-spoiler-open"
+          : revealOnHover
+            ? "msg-spoiler msg-spoiler-hover"
+            : "msg-spoiler"
+      }
       onClick={() => setRevealed(true)}
       onKeyDown={(e) => {
         if (e.key === "Enter" || e.key === " ") {
@@ -913,7 +949,13 @@ function renderInlineTokens(
     } else if (token.startsWith("~~") && token.endsWith("~~")) {
       nodes.push(<del key={key++}>{token.slice(2, -2)}</del>);
     } else if (token.startsWith("||") && token.endsWith("||")) {
-      nodes.push(<SpoilerSpan key={key++} text={token.slice(2, -2)} />);
+      nodes.push(
+        <SpoilerSpan
+          key={key++}
+          text={token.slice(2, -2)}
+          revealOnHover={Boolean(ctx.revealSpoilersOnHover)}
+        />
+      );
     } else if (
       (token.startsWith("*") && token.endsWith("*")) ||
       (token.startsWith("_") && token.endsWith("_"))
@@ -990,7 +1032,8 @@ function renderInlineTokens(
         );
       } else if (roleMention) {
         const role = ctx.roleLookup?.get(roleMention[1]);
-        const hex = roleColorHex(role?.color);
+        const hex =
+          ctx.showRoleColors === false ? null : roleColorHex(role?.color);
         nodes.push(
           <span
             key={key++}
@@ -1369,6 +1412,10 @@ interface MessageRowProps {
   editDraft: string;
   editBusy: boolean;
   confirmingDelete: boolean;
+  settings: ClientSettings;
+  profileOverrides: ProfileOverridesMap;
+  isDeletedLocally: boolean;
+  previousEdits?: string[];
   renderCtx: RenderLookupContext;
   favoriteGifUrls: Set<string>;
   onToggleFavoriteGif: (gif: GifResult, nextFav: boolean) => void;
@@ -1389,6 +1436,7 @@ interface MessageRowProps {
     guildId: string | null,
     canMention: boolean
   ) => void;
+  onOpenMessageMenu: (e: ReactMouseEvent, msg: Message) => void;
 }
 
 const MessageRow = memo(function MessageRow({
@@ -1401,6 +1449,10 @@ const MessageRow = memo(function MessageRow({
   editDraft,
   editBusy,
   confirmingDelete,
+  settings,
+  profileOverrides,
+  isDeletedLocally,
+  previousEdits,
   renderCtx,
   favoriteGifUrls,
   onToggleFavoriteGif,
@@ -1416,10 +1468,19 @@ const MessageRow = memo(function MessageRow({
   onDownloadFile,
   onOpenUserProfile,
   onOpenUserMenu,
+  onOpenMessageMenu,
 }: MessageRowProps) {
   const embeds = msg.embeds ?? [];
   const reactions = msg.reactions ?? [];
   const stickers = msg.stickers ?? [];
+  const localThemesOn = isPluginOn(settings, "local_profile_themes");
+  const exactTimestampsOn = isPluginOn(settings, "exact_timestamps");
+  const authorEff = resolveEffectiveUser(
+    msg.author,
+    profileOverrides,
+    localThemesOn
+  );
+  const { declutter, textMedia } = settings;
 
   // Collect all images in this message for gallery lightbox navigation.
   const galleryImages = useMemo<LightboxImage[]>(() => {
@@ -1510,12 +1571,24 @@ const MessageRow = memo(function MessageRow({
     msg.pending ? "msg-row-pending" : "",
     isMentioned ? "msg-row-mentioned" : "",
     isHighlighted ? "msg-row-highlight" : "",
+    isDeletedLocally ? "msg-row-deleted" : "",
+    !declutter.showAvatars ? "msg-row-no-avatar" : "",
   ]
     .filter(Boolean)
     .join(" ");
 
   return (
-    <article className={rowClass} data-message-id={msg.id}>
+    <article
+      className={rowClass}
+      data-message-id={msg.id}
+      onContextMenu={(e) => {
+        // Don't hijack right-click on author avatar/name which opens UserContextMenu.
+        const target = e.target as HTMLElement;
+        if (target.closest(".msg-avatar-btn, .msg-author-btn")) return;
+        e.preventDefault();
+        onOpenMessageMenu(e, msg);
+      }}
+    >
       {msg.referenced_message && (
         <div className="msg-reply-preview">
           <span className="reply-spine" aria-hidden="true" />
@@ -1534,28 +1607,38 @@ const MessageRow = memo(function MessageRow({
       )}
 
       <div className="msg-main">
-        {grouped ? (
-          <span className="msg-gutter-time">
-            {formatShortTime(msg.timestamp)}
-          </span>
-        ) : (
-          <button
-            type="button"
-            className="msg-avatar-btn"
-            onClick={() => onOpenUserProfile(msg.author, msg.guild_id)}
-            onContextMenu={(e) =>
-              onOpenUserMenu(e, msg.author, msg.guild_id, true)
-            }
-            aria-label={`View ${displayNameOf(msg.author)}'s profile`}
-          >
-            <img
-              className="msg-avatar"
-              src={msg.author.avatar_url}
-              alt=""
-              loading="lazy"
-            />
-          </button>
-        )}
+        {declutter.showAvatars &&
+          (grouped ? (
+            <span className="msg-gutter-time">
+              {declutter.showTimestamps
+                ? formatShortTime(msg.timestamp, textMedia.use24HourTime)
+                : ""}
+            </span>
+          ) : (
+            <button
+              type="button"
+              className="msg-avatar-btn"
+              onClick={() => onOpenUserProfile(msg.author, msg.guild_id)}
+              onContextMenu={(e) =>
+                onOpenUserMenu(e, msg.author, msg.guild_id, true)
+              }
+              aria-label={`View ${authorEff.displayName}'s profile`}
+            >
+              <img
+                className="msg-avatar"
+                src={authorEff.avatarUrl}
+                alt=""
+                loading="lazy"
+                style={
+                  authorEff.avatarBorderColor
+                    ? {
+                        boxShadow: `0 0 0 2px ${authorEff.avatarBorderColor}`,
+                      }
+                    : undefined
+                }
+              />
+            </button>
+          ))}
 
         <div className="msg-body">
           {!grouped && (
@@ -1563,16 +1646,37 @@ const MessageRow = memo(function MessageRow({
               <button
                 type="button"
                 className="msg-author msg-author-btn"
+                style={
+                  authorEff.nameColor
+                    ? { color: authorEff.nameColor }
+                    : undefined
+                }
                 onClick={() => onOpenUserProfile(msg.author, msg.guild_id)}
                 onContextMenu={(e) =>
                   onOpenUserMenu(e, msg.author, msg.guild_id, true)
                 }
               >
-                {displayNameOf(msg.author)}
+                {authorEff.displayName}
               </button>
-              <time className="msg-time" dateTime={msg.timestamp}>
-                {msg.pending ? "Sending…" : formatTimestamp(msg.timestamp)}
-              </time>
+              {authorEff.customBadge && (
+                <span className="local-badge-chip local-badge-chip-sm">
+                  {authorEff.customBadge}
+                </span>
+              )}
+              {declutter.showTimestamps && (
+                <time className="msg-time" dateTime={msg.timestamp}>
+                  {msg.pending
+                    ? "Sending…"
+                    : formatTimestamp(
+                        msg.timestamp,
+                        textMedia.use24HourTime,
+                        exactTimestampsOn
+                      )}
+                </time>
+              )}
+              {isDeletedLocally && (
+                <span className="msg-deleted-badge">Deleted locally</span>
+              )}
               {isOwn && !msg.pending && (
                 <span
                   className="msg-delivered-check"
@@ -1848,7 +1952,18 @@ const MessageRow = memo(function MessageRow({
                 </div>
               )}
 
-              {visibleEmbeds.length > 0 && (
+              {previousEdits && previousEdits.length > 0 && (
+                <div className="msg-edit-history">
+                  {previousEdits.map((prevText, idx) => (
+                    <div key={idx} className="msg-edit-prev">
+                      <span className="msg-edit-prev-tag">Before edit:</span>{" "}
+                      <span>{prevText}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {declutter.showEmbeds && visibleEmbeds.length > 0 && (
                 <div className="msg-embeds">
                   {visibleEmbeds.map((embed, i) => (
                     <EmbedCard
@@ -1863,11 +1978,13 @@ const MessageRow = memo(function MessageRow({
                 </div>
               )}
 
-              {standaloneClip && (
-                <div className="msg-embeds">
-                  <ClipEmbedPlayer clip={standaloneClip} poster={null} />
-                </div>
-              )}
+              {declutter.showLinkPreviews &&
+                textMedia.showLinkPreviews &&
+                standaloneClip && (
+                  <div className="msg-embeds">
+                    <ClipEmbedPlayer clip={standaloneClip} poster={null} />
+                  </div>
+                )}
 
               {stickers.length > 0 && (
                 <div className="msg-stickers">
@@ -1884,7 +2001,7 @@ const MessageRow = memo(function MessageRow({
                 </div>
               )}
 
-              {reactions.length > 0 && (
+              {declutter.showReactions && reactions.length > 0 && (
                 <div className="msg-reactions">
                   {reactions.map((r) => {
                     const key = `${r.emoji_id ?? "u"}:${r.emoji_name}`;
@@ -1977,6 +2094,10 @@ const MessageRow = memo(function MessageRow({
 export function ChatView({
   channelId,
   guildId,
+  settings,
+  profileOverrides,
+  deletedMessageIds = {},
+  editedMessageHistory = {},
   title,
   subtitle,
   avatarUrl,
@@ -2009,6 +2130,7 @@ export function ChatView({
   onRemoveMessage,
   onOpenUserProfile,
   onOpenUserMenu,
+  onCustomizeUserLocally,
   onNotify,
 }: ChatViewProps) {
   const [loading, setLoading] = useState(!hasCachedChannel && !isLocked);
@@ -2040,6 +2162,43 @@ export function ChatView({
     index: number;
   } | null>(null);
   const [downloadToast, setDownloadToast] = useState<string | null>(null);
+  const [msgMenu, setMsgMenu] = useState<{
+    x: number;
+    y: number;
+    msg: Message;
+  } | null>(null);
+  const msgMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!msgMenu) return;
+    function onDocDown(e: MouseEvent) {
+      if (msgMenuRef.current && !msgMenuRef.current.contains(e.target as Node)) {
+        setMsgMenu(null);
+      }
+    }
+    function onKey(e: KeyboardEvent) {
+      if (e.key === "Escape") setMsgMenu(null);
+    }
+    document.addEventListener("mousedown", onDocDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDocDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [msgMenu]);
+
+  const handleOpenMessageMenu = useCallback(
+    (e: ReactMouseEvent, msg: Message) => {
+      const x = Math.max(10, Math.min(e.clientX, window.innerWidth - 220));
+      const y = Math.max(10, Math.min(e.clientY, window.innerHeight - 280));
+      setMsgMenu({ x, y, msg });
+    },
+    []
+  );
+
+  const localThemesOn = isPluginOn(settings, "local_profile_themes");
+  const showCopyId =
+    settings.advanced.developerMode || isPluginOn(settings, "quick_id_copy");
 
   const listRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
@@ -2063,12 +2222,19 @@ export function ChatView({
 
   const userLookup = useMemo(() => {
     const map = new Map<string, string>();
-    map.set(currentUser.id, displayNameOf(currentUser));
+    map.set(
+      currentUser.id,
+      resolveEffectiveUser(currentUser, profileOverrides, localThemesOn)
+        .displayName
+    );
     for (const u of mentionCandidates) {
-      map.set(u.id, displayNameOf(u));
+      map.set(
+        u.id,
+        resolveEffectiveUser(u, profileOverrides, localThemesOn).displayName
+      );
     }
     return map;
-  }, [currentUser, mentionCandidates]);
+  }, [currentUser, mentionCandidates, profileOverrides, localThemesOn]);
 
   const roleLookup = useMemo(() => {
     const map = new Map<string, GuildRole>();
@@ -2087,8 +2253,20 @@ export function ChatView({
   }, [guildChannels]);
 
   const renderCtx = useMemo<RenderLookupContext>(
-    () => ({ userLookup, roleLookup, channelLookup }),
-    [userLookup, roleLookup, channelLookup]
+    () => ({
+      userLookup,
+      roleLookup,
+      channelLookup,
+      showRoleColors: settings.declutter.showRoleColors,
+      revealSpoilersOnHover: settings.textMedia.revealSpoilersOnHover,
+    }),
+    [
+      userLookup,
+      roleLookup,
+      channelLookup,
+      settings.declutter.showRoleColors,
+      settings.textMedia.revealSpoilersOnHover,
+    ]
   );
 
   const favoriteGifUrls = useMemo(() => {
@@ -2586,8 +2764,12 @@ export function ChatView({
   }, [typingNames]);
 
   return (
-    <section className="main-pane chat-pane" aria-label={title}>
-      <header className="pane-header chat-header">
+    <section
+      className="main-pane chat-pane"
+      data-edit-zone="chat-surface"
+      aria-label={title}
+    >
+      <header className="pane-header chat-header" data-edit-zone="chat-header">
         <div className="chat-header-title">
           {avatarUrl ? (
             <img className="chat-header-avatar" src={avatarUrl} alt="" />
@@ -2615,23 +2797,28 @@ export function ChatView({
           )}
         </div>
 
-        <div className="chat-header-actions">
+        <div
+          className="chat-header-actions"
+          data-edit-zone="chat-header-actions"
+        >
           {downloadToast && (
             <span className="chat-toast" role="status">
               {downloadToast}
             </span>
           )}
-          {!isLocked && (
+          {!isLocked && settings.declutter.showHeaderActions && (
             <>
-              <button
-                type="button"
-                className="header-action-btn"
-                onClick={handleJumpToTop}
-                title="Jump to top of conversation"
-              >
-                <IconArrowUp size={13} />
-                <span>Top</span>
-              </button>
+              {isPluginOn(settings, "jump_to_top") && (
+                <button
+                  type="button"
+                  className="header-action-btn"
+                  onClick={handleJumpToTop}
+                  title="Jump to top of conversation"
+                >
+                  <IconArrowUp size={13} />
+                  <span>Top</span>
+                </button>
+              )}
               <button
                 type="button"
                 className={
@@ -2765,6 +2952,7 @@ export function ChatView({
           <div className="chat-body-wrap">
             <div
               className="chat-messages"
+              data-edit-zone="message-area"
               ref={listRef}
               onScroll={handleScroll}
               role="log"
@@ -2921,6 +3109,10 @@ export function ChatView({
                         editDraft={editingId === msg.id ? editDraft : ""}
                         editBusy={editBusy}
                         confirmingDelete={confirmDeleteId === msg.id}
+                        settings={settings}
+                        profileOverrides={profileOverrides}
+                        isDeletedLocally={Boolean(deletedMessageIds[msg.id])}
+                        previousEdits={editedMessageHistory[msg.id]}
                         renderCtx={renderCtx}
                         favoriteGifUrls={favoriteGifUrls}
                         onToggleFavoriteGif={onToggleFavoriteGif}
@@ -2936,6 +3128,7 @@ export function ChatView({
                         onDownloadFile={handleDownloadFile}
                         onOpenUserProfile={onOpenUserProfile}
                         onOpenUserMenu={onOpenUserMenu}
+                        onOpenMessageMenu={handleOpenMessageMenu}
                       />
                     );
                   })}
@@ -2955,7 +3148,7 @@ export function ChatView({
             )}
           </div>
 
-          {typingLine && (
+          {settings.declutter.showTypingIndicators && typingLine && (
             <div className="typing-bar" role="status" aria-live="polite">
               <span className="typing-dots" aria-hidden="true">
                 <i />
@@ -2969,6 +3162,7 @@ export function ChatView({
           <MessageComposer
             channelId={channelId}
             guildId={guildId}
+            settings={settings}
             placeholder={isChannelHash ? `Message #${title}` : `Message ${title}`}
             draft={draft}
             onDraftChange={(val) => onDraftChange(channelId, val)}
@@ -2999,10 +3193,125 @@ export function ChatView({
         </>
       )}
 
+      {msgMenu && (
+        <div
+          ref={msgMenuRef}
+          className="ctx-menu ctx-menu-discord"
+          style={{ left: msgMenu.x, top: msgMenu.y }}
+          role="menu"
+          aria-label="Message actions"
+        >
+          <button
+            type="button"
+            role="menuitem"
+            className="ctx-item"
+            onClick={() => {
+              handleReply(msgMenu.msg);
+              setMsgMenu(null);
+            }}
+          >
+            Reply
+          </button>
+          {msgMenu.msg.content && (
+            <button
+              type="button"
+              role="menuitem"
+              className="ctx-item"
+              onClick={() => {
+                void navigator.clipboard?.writeText(msgMenu.msg.content);
+                onNotify?.("Copied message text");
+                setMsgMenu(null);
+              }}
+            >
+              Copy Text
+            </button>
+          )}
+          <button
+            type="button"
+            role="menuitem"
+            className="ctx-item"
+            onClick={() => {
+              const link = `https://discord.com/channels/${
+                msgMenu.msg.guild_id ?? "@me"
+              }/${msgMenu.msg.channel_id}/${msgMenu.msg.id}`;
+              void navigator.clipboard?.writeText(link);
+              onNotify?.("Copied message link");
+              setMsgMenu(null);
+            }}
+          >
+            Copy Message Link
+          </button>
+          {msgMenu.msg.author.id === currentUser.id && !msgMenu.msg.pending && (
+            <>
+              <div className="ctx-divider" />
+              <button
+                type="button"
+                role="menuitem"
+                className="ctx-item"
+                onClick={() => {
+                  handleStartEdit(msgMenu.msg);
+                  setMsgMenu(null);
+                }}
+              >
+                Edit Message
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="ctx-item ctx-item-danger"
+                onClick={() => {
+                  void handleConfirmDelete(msgMenu.msg);
+                  setMsgMenu(null);
+                }}
+              >
+                Delete Message
+              </button>
+            </>
+          )}
+          {onCustomizeUserLocally && (
+            <>
+              <div className="ctx-divider" />
+              <button
+                type="button"
+                role="menuitem"
+                className="ctx-item"
+                onClick={() => {
+                  onCustomizeUserLocally(msgMenu.msg.author);
+                  setMsgMenu(null);
+                }}
+              >
+                Customize Author Locally
+              </button>
+            </>
+          )}
+          {showCopyId && (
+            <>
+              <div className="ctx-divider" />
+              <button
+                type="button"
+                role="menuitem"
+                className="ctx-item ctx-item-id"
+                onClick={() => {
+                  void navigator.clipboard?.writeText(msgMenu.msg.id);
+                  onNotify?.("Copied Message ID");
+                  setMsgMenu(null);
+                }}
+              >
+                <span className="ctx-id-badge" aria-hidden="true">
+                  ID
+                </span>
+                <span>Copy Message ID</span>
+              </button>
+            </>
+          )}
+        </div>
+      )}
+
       {lightbox && (
         <MediaLightbox
           items={lightbox.items}
           initialIndex={lightbox.index}
+          allowEditor={isPluginOn(settings, "image_editor")}
           onClose={() => setLightbox(null)}
         />
       )}

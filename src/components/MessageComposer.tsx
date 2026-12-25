@@ -32,6 +32,12 @@ import {
   sendTyping,
 } from "../lib/api";
 import {
+  ClientSettings,
+  ComposerActionKey,
+  isPluginOn,
+} from "../lib/settings";
+import { cleanTrackingUrls } from "../plugins/registry";
+import {
   RenderLookupContext,
   StickerVisual,
   renderMessageContent,
@@ -143,6 +149,7 @@ interface FormatMenuState {
 interface MessageComposerProps {
   channelId: string;
   guildId: string | null;
+  settings: ClientSettings;
   placeholder: string;
   draft: string;
   onDraftChange: (value: string) => void;
@@ -1143,6 +1150,7 @@ const StickerPickerPopover = memo(function StickerPickerPopover({
 export function MessageComposer({
   channelId,
   guildId,
+  settings,
   placeholder,
   draft,
   onDraftChange,
@@ -1200,9 +1208,17 @@ export function MessageComposer({
     });
   }, [onNotify]);
 
+  const silentPluginOn = isPluginOn(settings, "silent_typing");
+  const formatPluginOn = isPluginOn(settings, "visual_format_mode");
+  const emojiLinkPluginOn = isPluginOn(settings, "emoji_link_48px");
+  const cleanUrlsPluginOn = isPluginOn(settings, "clean_urls");
+
+  const effectiveSilentTyping = silentPluginOn && silentTyping;
+  const effectiveFormatMode = formatPluginOn && formatMode;
+
   const maybeBroadcastTyping = useCallback(
     (nextValue: string) => {
-      if (silentTyping) return;
+      if (effectiveSilentTyping) return;
       const trimmed = nextValue.trim();
       if (!trimmed || trimmed.startsWith("/")) return;
       const now = Date.now();
@@ -1215,10 +1231,10 @@ export function MessageComposer({
       lastTypingSentRef.current = { channelId, ts: now };
       void sendTyping(channelId).catch(() => {});
     },
-    [channelId, silentTyping]
+    [channelId, effectiveSilentTyping]
   );
 
-  const [linkExternalEmojis, setLinkExternalEmojis] = useState(() => {
+  const [linkExternalEmojisRaw, setLinkExternalEmojis] = useState(() => {
     try {
       const saved = window.localStorage.getItem(EMOJI_LINK_MODE_STORAGE);
       return saved === null ? true : saved === "1";
@@ -1226,6 +1242,7 @@ export function MessageComposer({
       return true;
     }
   });
+  const linkExternalEmojis = emojiLinkPluginOn && linkExternalEmojisRaw;
 
   const handleToggleLinkExternal = useCallback(() => {
     setLinkExternalEmojis((prev) => {
@@ -1810,7 +1827,10 @@ export function MessageComposer({
       }))
     );
 
-    const ok = await onSend(content, encodedFiles);
+    const ok = await onSend(
+      cleanUrlsPluginOn ? cleanTrackingUrls(content) : content,
+      encodedFiles
+    );
     if (ok) {
       currentAttachments.forEach((a) => {
         if (a.previewUrl) URL.revokeObjectURL(a.previewUrl);
@@ -2128,7 +2148,7 @@ export function MessageComposer({
       )}
 
       {/* Visual Formatting Mode indicator & live rendered preview */}
-      {formatMode && (
+      {effectiveFormatMode && (
         <div className="format-mode-panel">
           <div className="format-mode-bar">
             <span className="format-mode-badge">Format Mode</span>
@@ -2207,27 +2227,31 @@ export function MessageComposer({
       />
 
       <div
+        data-edit-zone="composer"
         className={
-          formatMode ? "composer-box composer-box-format" : "composer-box"
+          effectiveFormatMode ? "composer-box composer-box-format" : "composer-box"
         }
       >
-        <button
-          type="button"
-          className="composer-icon-btn"
-          onClick={() => fileInputRef.current?.click()}
-          disabled={sending}
-          title="Attach files"
-          aria-label="Attach files"
-        >
-          <svg width="17" height="17" viewBox="0 0 24 24" fill="none">
-            <path
-              d="M12 5v14M5 12h14"
-              stroke="currentColor"
-              strokeWidth="2"
-              strokeLinecap="round"
-            />
-          </svg>
-        </button>
+        {settings.declutter.showAttachButton && (
+          <button
+            type="button"
+            data-edit-item="composer:attach"
+            className="composer-icon-btn"
+            onClick={() => fileInputRef.current?.click()}
+            disabled={sending}
+            title="Attach files"
+            aria-label="Attach files"
+          >
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none">
+              <path
+                d="M12 5v14M5 12h14"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+              />
+            </svg>
+          </button>
+        )}
 
         <textarea
           ref={textareaRef}
@@ -2247,7 +2271,7 @@ export function MessageComposer({
           onPaste={handlePaste}
           onContextMenu={handleTextareaContextMenu}
           placeholder={
-            formatMode
+            effectiveFormatMode
               ? `${placeholder} (Select text & right-click to format)`
               : placeholder
           }
@@ -2255,161 +2279,213 @@ export function MessageComposer({
         />
 
         <div className="composer-right-actions">
-          <button
-            type="button"
-            className={
-              popover === "gif"
-                ? "composer-icon-btn composer-icon-active"
-                : "composer-icon-btn"
+          {settings.layout.composerOrder.map((actionKey: ComposerActionKey) => {
+            if (actionKey === "gif") {
+              if (!settings.declutter.showGifButton) return null;
+              return (
+                <button
+                  key="gif"
+                  type="button"
+                  data-edit-item="composer:gif"
+                  className={
+                    popover === "gif"
+                      ? "composer-icon-btn composer-icon-active"
+                      : "composer-icon-btn"
+                  }
+                  onClick={() => setPopover((p) => (p === "gif" ? null : "gif"))}
+                  disabled={sending}
+                  title="Send a GIF"
+                  aria-label="GIF picker"
+                >
+                  <span className="gif-label">GIF</span>
+                </button>
+              );
             }
-            onClick={() => setPopover((p) => (p === "gif" ? null : "gif"))}
-            disabled={sending}
-            title="Send a GIF"
-            aria-label="GIF picker"
-          >
-            <span className="gif-label">GIF</span>
-          </button>
 
-          <button
-            type="button"
-            className={
-              popover === "sticker"
-                ? "composer-icon-btn composer-icon-active"
-                : "composer-icon-btn"
+            if (actionKey === "sticker") {
+              if (!settings.declutter.showStickerButton) return null;
+              return (
+                <button
+                  key="sticker"
+                  type="button"
+                  data-edit-item="composer:sticker"
+                  className={
+                    popover === "sticker"
+                      ? "composer-icon-btn composer-icon-active"
+                      : "composer-icon-btn"
+                  }
+                  onClick={() =>
+                    setPopover((p) => (p === "sticker" ? null : "sticker"))
+                  }
+                  disabled={sending}
+                  title="Send a Sticker"
+                  aria-label="Sticker picker"
+                >
+                  <IconSticker size={17} />
+                </button>
+              );
             }
-            onClick={() =>
-              setPopover((p) => (p === "sticker" ? null : "sticker"))
-            }
-            disabled={sending}
-            title="Send a Sticker"
-            aria-label="Sticker picker"
-          >
-            <IconSticker size={17} />
-          </button>
 
-          <button
-            type="button"
-            className={
-              popover === "emoji"
-                ? "composer-icon-btn composer-icon-active"
-                : "composer-icon-btn"
+            if (actionKey === "emoji") {
+              if (!settings.declutter.showEmojiButton) return null;
+              return (
+                <button
+                  key="emoji"
+                  type="button"
+                  data-edit-item="composer:emoji"
+                  className={
+                    popover === "emoji"
+                      ? "composer-icon-btn composer-icon-active"
+                      : "composer-icon-btn"
+                  }
+                  onClick={() =>
+                    setPopover((p) => (p === "emoji" ? null : "emoji"))
+                  }
+                  disabled={sending}
+                  title="Insert emoji"
+                  aria-label="Emoji picker"
+                >
+                  <svg width="17" height="17" viewBox="0 0 24 24" fill="none">
+                    <circle
+                      cx="12"
+                      cy="12"
+                      r="9"
+                      stroke="currentColor"
+                      strokeWidth="1.8"
+                    />
+                    <path
+                      d="M8.5 14.2c.9 1.3 2.1 2 3.5 2s2.6-.7 3.5-2"
+                      stroke="currentColor"
+                      strokeWidth="1.8"
+                      strokeLinecap="round"
+                    />
+                    <circle cx="9" cy="10" r="1.1" fill="currentColor" />
+                    <circle cx="15" cy="10" r="1.1" fill="currentColor" />
+                  </svg>
+                </button>
+              );
             }
-            onClick={() => setPopover((p) => (p === "emoji" ? null : "emoji"))}
-            disabled={sending}
-            title="Insert emoji"
-            aria-label="Emoji picker"
-          >
-            <svg width="17" height="17" viewBox="0 0 24 24" fill="none">
-              <circle
-                cx="12"
-                cy="12"
-                r="9"
-                stroke="currentColor"
-                strokeWidth="1.8"
-              />
-              <path
-                d="M8.5 14.2c.9 1.3 2.1 2 3.5 2s2.6-.7 3.5-2"
-                stroke="currentColor"
-                strokeWidth="1.8"
-                strokeLinecap="round"
-              />
-              <circle cx="9" cy="10" r="1.1" fill="currentColor" />
-              <circle cx="15" cy="10" r="1.1" fill="currentColor" />
-            </svg>
-          </button>
 
-          <button
-            type="button"
-            className={
-              silentTyping
-                ? "composer-silent-btn composer-silent-active"
-                : "composer-silent-btn"
+            if (actionKey === "silent") {
+              if (!silentPluginOn || !settings.declutter.showSilentTypingButton) {
+                return null;
+              }
+              return (
+                <button
+                  key="silent"
+                  type="button"
+                  data-edit-item="composer:silent"
+                  className={
+                    effectiveSilentTyping
+                      ? "composer-silent-btn composer-silent-active"
+                      : "composer-silent-btn"
+                  }
+                  onClick={handleToggleSilentTyping}
+                  disabled={sending}
+                  aria-pressed={effectiveSilentTyping}
+                  title={
+                    effectiveSilentTyping
+                      ? "Silent Typing ON — others cannot see when you type (click to allow)"
+                      : "Typing Indicator ON — click to hide when you type"
+                  }
+                  aria-label={
+                    effectiveSilentTyping
+                      ? "Silent Typing enabled"
+                      : "Enable Silent Typing"
+                  }
+                >
+                  {effectiveSilentTyping ? (
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none">
+                      <circle cx="7" cy="12" r="1.5" fill="currentColor" opacity="0.45" />
+                      <circle cx="12" cy="12" r="1.5" fill="currentColor" opacity="0.45" />
+                      <circle cx="17" cy="12" r="1.5" fill="currentColor" opacity="0.45" />
+                      <path
+                        d="M4 4l16 16"
+                        stroke="currentColor"
+                        strokeWidth="2"
+                        strokeLinecap="round"
+                      />
+                    </svg>
+                  ) : (
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none">
+                      <circle cx="7" cy="12" r="1.6" fill="currentColor" />
+                      <circle cx="12" cy="12" r="1.6" fill="currentColor" />
+                      <circle cx="17" cy="12" r="1.6" fill="currentColor" />
+                    </svg>
+                  )}
+                </button>
+              );
             }
-            onClick={handleToggleSilentTyping}
-            disabled={sending}
-            aria-pressed={silentTyping}
-            title={
-              silentTyping
-                ? "Silent Typing ON — others cannot see when you type (click to allow)"
-                : "Typing Indicator ON — click to hide when you type"
-            }
-            aria-label={
-              silentTyping
-                ? "Silent Typing enabled"
-                : "Enable Silent Typing"
-            }
-          >
-            {silentTyping ? (
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none">
-                <circle cx="7" cy="12" r="1.5" fill="currentColor" opacity="0.45" />
-                <circle cx="12" cy="12" r="1.5" fill="currentColor" opacity="0.45" />
-                <circle cx="17" cy="12" r="1.5" fill="currentColor" opacity="0.45" />
-                <path
-                  d="M4 4l16 16"
-                  stroke="currentColor"
-                  strokeWidth="2"
-                  strokeLinecap="round"
-                />
-              </svg>
-            ) : (
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none">
-                <circle cx="7" cy="12" r="1.6" fill="currentColor" />
-                <circle cx="12" cy="12" r="1.6" fill="currentColor" />
-                <circle cx="17" cy="12" r="1.6" fill="currentColor" />
-              </svg>
-            )}
-          </button>
 
-          <button
-            type="button"
-            className={
-              formatMode
-                ? "composer-format-btn composer-format-active"
-                : "composer-format-btn"
+            if (actionKey === "format") {
+              if (!formatPluginOn || !settings.declutter.showFormatModeButton) {
+                return null;
+              }
+              return (
+                <button
+                  key="format"
+                  type="button"
+                  data-edit-item="composer:format"
+                  className={
+                    effectiveFormatMode
+                      ? "composer-format-btn composer-format-active"
+                      : "composer-format-btn"
+                  }
+                  onClick={() => {
+                    setFormatMode((prev) => !prev);
+                    setFormatMenu(null);
+                    textareaRef.current?.focus();
+                  }}
+                  disabled={sending}
+                  aria-pressed={effectiveFormatMode}
+                  title={
+                    effectiveFormatMode
+                      ? "Exit Format Mode"
+                      : "Format Mode (select text & right-click to style)"
+                  }
+                  aria-label="Toggle Format Mode"
+                >
+                  Aa
+                </button>
+              );
             }
-            onClick={() => {
-              setFormatMode((prev) => !prev);
-              setFormatMenu(null);
-              textareaRef.current?.focus();
-            }}
-            disabled={sending}
-            aria-pressed={formatMode}
-            title={
-              formatMode
-                ? "Exit Format Mode"
-                : "Format Mode (select text & right-click to style)"
-            }
-            aria-label="Toggle Format Mode"
-          >
-            Aa
-          </button>
 
-          <button
-            type="button"
-            className={
-              canSend
-                ? "composer-send-btn composer-send-ready"
-                : "composer-send-btn"
+            if (actionKey === "send") {
+              if (!settings.declutter.showSendButton) return null;
+              return (
+                <button
+                  key="send"
+                  type="button"
+                  data-edit-item="composer:send"
+                  className={
+                    canSend
+                      ? "composer-send-btn composer-send-ready"
+                      : "composer-send-btn"
+                  }
+                  onClick={() => void handleSubmit()}
+                  disabled={!canSend}
+                  title="Send message"
+                  aria-label="Send message"
+                >
+                  {sending ? (
+                    <span className="spinner spinner-dark" aria-hidden="true" />
+                  ) : (
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
+                      <path
+                        d="M12 19V5m0 0-5.5 5.5M12 5l5.5 5.5"
+                        stroke="currentColor"
+                        strokeWidth="2.2"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      />
+                    </svg>
+                  )}
+                </button>
+              );
             }
-            onClick={() => void handleSubmit()}
-            disabled={!canSend}
-            title="Send message"
-            aria-label="Send message"
-          >
-            {sending ? (
-              <span className="spinner spinner-dark" aria-hidden="true" />
-            ) : (
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
-                <path
-                  d="M12 19V5m0 0-5.5 5.5M12 5l5.5 5.5"
-                  stroke="currentColor"
-                  strokeWidth="2.2"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                />
-              </svg>
-            )}
-          </button>
+
+            return null;
+          })}
         </div>
       </div>
 

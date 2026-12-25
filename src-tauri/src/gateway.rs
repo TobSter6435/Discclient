@@ -12,9 +12,10 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::async_runtime::JoinHandle;
 use tauri::{AppHandle, Emitter};
+use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::time::Interval;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
@@ -129,6 +130,9 @@ pub enum GatewayEvent {
         user_id: String,
         note: String,
     },
+    Ping {
+        ms: u64,
+    },
 }
 
 #[derive(Default)]
@@ -136,6 +140,7 @@ pub struct GatewayManager {
     generation: Arc<AtomicU64>,
     task: Mutex<Option<JoinHandle<()>>>,
     snapshot: Arc<Mutex<Option<ReadySnapshot>>>,
+    outbound_tx: Mutex<Option<UnboundedSender<String>>>,
 }
 
 impl GatewayManager {
@@ -145,6 +150,44 @@ impl GatewayManager {
         if let Ok(mut guard) = self.snapshot.lock() {
             if guard.is_none() {
                 *guard = Some(snap);
+            }
+        }
+    }
+
+    /// Sends a Gateway op 3 Presence Update over the active WebSocket connection.
+    pub fn send_presence(
+        &self,
+        status: &str,
+        custom_text: Option<&str>,
+        custom_emoji: Option<&str>,
+    ) {
+        let mut activities = Vec::new();
+        if let Some(text) = custom_text.map(str::trim).filter(|s| !s.is_empty()) {
+            let emoji_val = custom_emoji
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|name| serde_json::json!({ "name": name }));
+            activities.push(serde_json::json!({
+                "name": "Custom Status",
+                "type": 4,
+                "state": text,
+                "emoji": emoji_val,
+            }));
+        }
+
+        let payload = serde_json::json!({
+            "op": 3,
+            "d": {
+                "since": if status == "idle" { 1 } else { 0 },
+                "activities": activities,
+                "status": status,
+                "afk": status == "idle",
+            }
+        });
+
+        if let Ok(guard) = self.outbound_tx.lock() {
+            if let Some(tx) = guard.as_ref() {
+                let _ = tx.send(payload.to_string());
             }
         }
     }
@@ -162,9 +205,13 @@ impl GatewayManager {
         let gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let generation = Arc::clone(&self.generation);
         let snapshot = Arc::clone(&self.snapshot);
+        let (tx, rx) = mpsc::unbounded_channel::<String>();
+        if let Ok(mut out_guard) = self.outbound_tx.lock() {
+            *out_guard = Some(tx);
+        }
 
         let handle = tauri::async_runtime::spawn(async move {
-            run_gateway_loop(app, token, gen, generation, snapshot).await;
+            run_gateway_loop(app, token, gen, generation, snapshot, rx).await;
         });
 
         *task_guard = Some(handle);
@@ -173,6 +220,9 @@ impl GatewayManager {
 
     pub fn stop(&self) {
         self.generation.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut out_guard) = self.outbound_tx.lock() {
+            *out_guard = None;
+        }
         if let Ok(mut task_guard) = self.task.lock() {
             if let Some(handle) = task_guard.take() {
                 handle.abort();
@@ -770,6 +820,7 @@ async fn run_gateway_loop(
     gen: u64,
     generation: Arc<AtomicU64>,
     snapshot_store: Arc<Mutex<Option<ReadySnapshot>>>,
+    mut outbound_rx: UnboundedReceiver<String>,
 ) {
     let mut session_id: Option<String> = None;
     let mut resume_url: Option<String> = None;
@@ -847,12 +898,21 @@ async fn run_gateway_loop(
 
         let (mut write, mut read) = ws_stream.split();
         let mut heartbeat: Option<Interval> = None;
+        let mut last_hb_sent: Option<Instant> = None;
         let mut should_stop = false;
         let mut zlib_decoder = ZlibStreamDecoder::new();
 
         while generation.load(Ordering::SeqCst) == gen {
             let incoming = tokio::select! {
                 msg = read.next() => msg,
+                outbound = outbound_rx.recv() => {
+                    if let Some(payload) = outbound {
+                        if write.send(WsMessage::Text(payload.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    continue;
+                }
                 _ = async {
                     if let Some(ref mut hb) = heartbeat {
                         hb.tick().await;
@@ -861,6 +921,7 @@ async fn run_gateway_loop(
                     }
                 } => {
                     let hb_msg = serde_json::json!({ "op": 1, "d": last_seq }).to_string();
+                    last_hb_sent = Some(Instant::now());
                     if write.send(WsMessage::Text(hb_msg.into())).await.is_err() {
                         break;
                     }
@@ -1011,7 +1072,12 @@ async fn run_gateway_loop(
                             tokio::time::sleep(Duration::from_secs(2)).await;
                             break;
                         }
-                        11 => {}
+                        11 => {
+                            if let Some(sent_at) = last_hb_sent.take() {
+                                let ms = sent_at.elapsed().as_millis() as u64;
+                                emit_event(&app, gen, &generation, GatewayEvent::Ping { ms });
+                            }
+                        }
                         0 => {
                             let event_name =
                                 payload.get("t").and_then(|v| v.as_str()).unwrap_or("");

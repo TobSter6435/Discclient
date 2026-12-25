@@ -32,6 +32,9 @@ interface ServerRailProps {
   mutedGuildIds: Set<string>;
   guildSettings: Record<string, GuildNotificationSettings>;
   showAllChannels: boolean;
+  showFavoritesTab?: boolean;
+  showBrowserTabs?: boolean;
+  showCopyId?: boolean;
   unreadByGuild: Record<string, GuildUnreadState>;
   onSelectHome: () => void;
   onSelectFavorites: () => void;
@@ -176,6 +179,9 @@ export const ServerRail = memo(function ServerRail({
   mutedGuildIds,
   guildSettings,
   showAllChannels,
+  showFavoritesTab = true,
+  showBrowserTabs = true,
+  showCopyId = true,
   unreadByGuild,
   onSelectHome,
   onSelectFavorites,
@@ -763,7 +769,11 @@ export const ServerRail = memo(function ServerRail({
   const isHome = !showingFavorites && selectedGuildId === null;
 
   return (
-    <nav className="server-rail" aria-label="Servers">
+    <nav
+      className="server-rail"
+      aria-label="Servers"
+      data-edit-zone="server-rail"
+    >
       {/* Home button */}
       <div className="rail-item-wrap">
         {isHome && <span className="rail-pill" aria-hidden="true" />}
@@ -790,25 +800,27 @@ export const ServerRail = memo(function ServerRail({
       </div>
 
       {/* Dedicated Favorites Tab button */}
-      <div className="rail-item-wrap">
-        {showingFavorites && <span className="rail-pill" aria-hidden="true" />}
-        <button
-          type="button"
-          className={
-            showingFavorites
-              ? "rail-btn rail-btn-fav rail-btn-active"
-              : "rail-btn rail-btn-fav"
-          }
-          onClick={onSelectFavorites}
-          title={`Favorites (${favoritesCount}) — Starred Servers, Groups & DMs`}
-          aria-label="Favorites"
-          aria-current={showingFavorites ? "page" : undefined}
-        >
-          <span className="rail-star-glyph" aria-hidden="true">
-            <IconStar size={17} filled={showingFavorites} />
-          </span>
-        </button>
-      </div>
+      {showFavoritesTab && (
+        <div className="rail-item-wrap">
+          {showingFavorites && <span className="rail-pill" aria-hidden="true" />}
+          <button
+            type="button"
+            className={
+              showingFavorites
+                ? "rail-btn rail-btn-fav rail-btn-active"
+                : "rail-btn rail-btn-fav"
+            }
+            onClick={onSelectFavorites}
+            title={`Favorites (${favoritesCount}) — Starred Servers, Groups & DMs`}
+            aria-label="Favorites"
+            aria-current={showingFavorites ? "page" : undefined}
+          >
+            <span className="rail-star-glyph" aria-hidden="true">
+              <IconStar size={17} filled={showingFavorites} />
+            </span>
+          </button>
+        </div>
+      )}
 
       <div className="rail-divider" aria-hidden="true" />
 
@@ -1035,17 +1047,19 @@ export const ServerRail = memo(function ServerRail({
                 >
                   Invite to Server
                 </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="ctx-item"
-                  onClick={() => {
-                    onSelectGuild(g.id, true);
-                    setCtxMenu(null);
-                  }}
-                >
-                  Open in New Tab
-                </button>
+                {showBrowserTabs && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="ctx-item"
+                    onClick={() => {
+                      onSelectGuild(g.id, true);
+                      setCtxMenu(null);
+                    }}
+                  >
+                    Open in New Tab
+                  </button>
+                )}
 
                 <div className="ctx-divider" />
 
@@ -1359,17 +1373,19 @@ export const ServerRail = memo(function ServerRail({
                   </button>
                   {openSubmenu === "copy" && (
                     <div className="ctx-submenu" role="menu">
-                      <button
-                        type="button"
-                        className="ctx-item"
-                        onClick={() => {
-                          void navigator.clipboard?.writeText(g.id);
-                          onNotify("Copied Server ID");
-                          setCtxMenu(null);
-                        }}
-                      >
-                        Copy Server ID
-                      </button>
+                      {showCopyId && (
+                        <button
+                          type="button"
+                          className="ctx-item"
+                          onClick={() => {
+                            void navigator.clipboard?.writeText(g.id);
+                            onNotify("Copied Server ID");
+                            setCtxMenu(null);
+                          }}
+                        >
+                          Copy Server ID
+                        </button>
+                      )}
                       <button
                         type="button"
                         className="ctx-item"

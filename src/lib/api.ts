@@ -37,6 +37,53 @@ export interface MutualGuild {
   nick: string | null;
 }
 
+export interface AccountDetails {
+  id: string;
+  username: string;
+  global_name: string | null;
+  discriminator: string;
+  avatar_url: string;
+  banner_url: string | null;
+  accent_color: number | null;
+  bio: string | null;
+  pronouns: string | null;
+  email: string | null;
+  phone: string | null;
+  verified: boolean;
+  mfa_enabled: boolean;
+}
+
+export interface AuthSessionInfo {
+  id_hash: string;
+  os: string;
+  platform: string;
+  location: string;
+  approx_last_used_time: string;
+}
+
+export interface UserConnection {
+  id: string;
+  name: string;
+  kind: string;
+  verified: boolean;
+  visibility: number;
+}
+
+export interface LocalProfileOverride {
+  displayName?: string | null;
+  avatarUrl?: string | null;
+  bannerUrl?: string | null;
+  themePrimary?: string | null;
+  themeAccent?: string | null;
+  nameColor?: string | null;
+  avatarBorderColor?: string | null;
+  customBadge?: string | null;
+  bioStyle?: string | null;
+  localNote?: string | null;
+}
+
+export type ProfileOverridesMap = Record<string, LocalProfileOverride>;
+
 export interface UserProfile {
   user: UserSummary;
   banner_url: string | null;
@@ -376,6 +423,10 @@ export type GatewayEvent =
       type: "note_update";
       user_id: string;
       note: string;
+    }
+  | {
+      type: "ping";
+      ms: number;
     };
 
 export type AuthErrorKind =
@@ -815,4 +866,106 @@ export function sendDesktopNotification(
   body: string
 ): Promise<void> {
   return invoke<void>("send_desktop_notification", { title, body });
+}
+
+// --- v0.2.0: Settings, Local Profile Overrides, Account Profile Sync, Devices & Connections ---
+
+export function loadClientSettings(): Promise<unknown | null> {
+  return invoke<unknown | null>("load_client_settings");
+}
+
+export function saveClientSettings(settings: unknown): Promise<void> {
+  return invoke<void>("save_client_settings", { settings });
+}
+
+export function clearLocalCaches(): Promise<void> {
+  return invoke<void>("clear_local_caches");
+}
+
+export function loadProfileOverrides(): Promise<ProfileOverridesMap> {
+  return invoke<ProfileOverridesMap>("load_profile_overrides");
+}
+
+export function saveProfileOverride(
+  userId: string,
+  overrideData: LocalProfileOverride
+): Promise<ProfileOverridesMap> {
+  return invoke<ProfileOverridesMap>("save_profile_override", {
+    userId,
+    overrideData,
+  });
+}
+
+export function resetProfileOverride(
+  userId: string
+): Promise<ProfileOverridesMap> {
+  return invoke<ProfileOverridesMap>("reset_profile_override", { userId });
+}
+
+export function getAccountDetails(): Promise<AccountDetails> {
+  return invoke<AccountDetails>("get_account_details");
+}
+
+export function updateOwnAccount(params: {
+  globalName?: string | null;
+  avatarDataUri?: string | null;
+  bannerDataUri?: string | null;
+}): Promise<AccountDetails> {
+  return invoke<AccountDetails>("update_own_account", {
+    globalName: params.globalName ?? null,
+    avatarDataUri: params.avatarDataUri ?? null,
+    bannerDataUri: params.bannerDataUri ?? null,
+  });
+}
+
+export function updateOwnProfile(params: {
+  bio?: string | null;
+  pronouns?: string | null;
+  accentColor?: number | null;
+}): Promise<void> {
+  return invoke<void>("update_own_profile", {
+    bio: params.bio ?? null,
+    pronouns: params.pronouns ?? null,
+    accentColor: params.accentColor ?? null,
+  });
+}
+
+export function updateOwnStatus(params: {
+  status: string;
+  customText?: string | null;
+  customEmoji?: string | null;
+}): Promise<void> {
+  return invoke<void>("update_own_status", {
+    status: params.status,
+    customText: params.customText ?? null,
+    customEmoji: params.customEmoji ?? null,
+  });
+}
+
+export function getAuthSessions(): Promise<AuthSessionInfo[]> {
+  return invoke<AuthSessionInfo[]>("get_auth_sessions");
+}
+
+export function revokeAuthSession(sessionIdHash: string): Promise<void> {
+  return invoke<void>("revoke_auth_session", { sessionIdHash });
+}
+
+export function getUserConnections(): Promise<UserConnection[]> {
+  return invoke<UserConnection[]>("get_user_connections");
+}
+
+export function updatePrivacySettings(params: {
+  explicitContentFilter?: number | null;
+  defaultGuildsRestricted?: boolean | null;
+  friendSourceAll?: boolean | null;
+  friendSourceMutualGuilds?: boolean | null;
+  friendSourceMutualFriends?: boolean | null;
+}): Promise<void> {
+  return invoke<void>("update_privacy_settings", {
+    explicitContentFilter: params.explicitContentFilter ?? null,
+    defaultGuildsRestricted: params.defaultGuildsRestricted ?? null,
+    friendSourceAll: params.friendSourceAll ?? null,
+    friendSourceMutualGuilds: params.friendSourceMutualGuilds ?? null,
+    friendSourceMutualFriends: params.friendSourceMutualFriends ?? null,
+  });
 }

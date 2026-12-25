@@ -2,19 +2,30 @@
 
 A clean, minimal, fast, zero-telemetry Discord desktop client built with **React**, **TypeScript**, **Rust**, and **Tauri v2**.
 
-> **Status:** `v0.1.0` — First usable daily-driver text client release. Voice/video calls and a full settings/theme editor are next on the roadmap.
+> **Status:** `v0.2.0` — Complete customizable daily-driver Discord text client featuring a full Settings menu, Live Visual Edit Mode, unlimited local profile overrides, and a modular 14-plugin registry. Voice/video calls and a server member list are next on the roadmap.
 
 ## Highlights
 
 - **Zero Client Telemetry:** No analytics, tracking, or background bloat. Credentials stay strictly inside Rust (`AppData` `0600` + OS keyring mirror) and are never exposed to the WebView frontend.
-- **Fast by Default:** `zlib-stream` Gateway compression, local `ReadySnapshot` fast-boot caching, pooled HTTP/2 keep-alive client, hover-intent channel prefetching, in-memory message & profile caching, and optimistic message sending.
-- **Native Desktop Experience:**
+- **Fast by Default:** `zlib-stream` Gateway compression, local `ReadySnapshot` fast-boot caching, pooled HTTP/2 keep-alive client, hover-intent channel prefetching, in-memory message & profile caching, optimistic message sending, and an optional live **Performance HUD** (FPS, real Gateway RTT ping, cached channels).
+- **Live Visual Edit Mode (`Ctrl+Shift+E`):**
+  - Edit colors, wallpapers, corner radius, spacing, density, and element visibility directly on top of the live Discclient UI with a draggable floating toolbar.
+  - **Left-click** any highlighted zone or button for a context-aware live inspector, **hold & drag** to reorder composer buttons, sidebar sections, or flip the Server Rail left/right (plus drag-resize sidebar width), and **right-click** to navigate through servers, channels, and DMs while editing.
+  - Includes **Undo (`Ctrl+Z`)**, **Hidden Elements** quick-restore, and a 1-click **Classic Discord Look** preset.
+- **Full Settings Menu (`Ctrl+,`) & Theme / Layout Studio:**
+  - **Appearance & Theme Studio:** 4 built-in presets (*Discclient Midnight*, *AMOLED Pure Black*, *Classic Discord Dark*, *Minimal Light*), 9 live color token pickers, custom Wallpaper image/gradient with opacity/blur/brightness sliders, font & Cozy/Compact density controls, Theme JSON import/export, and live hot-reloading Custom CSS.
+  - **Layout & Declutter Studio:** Drag-and-drop toolbar & sidebar ordering, panel positioning, width sliders, and individual visibility toggles for composer buttons, layout chrome, and message elements.
+  - **Discord Settings Parity:** My Account (masked email/phone, 2FA/verified pills, status switcher), Privacy & Safety, Devices & Sessions (list & revoke), Connections, Notifications (desktop, local chime, DND suppression), Text & Images, Accessibility, customizable Keybinds, and Advanced tools.
+- **Two-Layer Profile Customization:**
+  - **Synced Discord Profile:** Edit Display Name, Avatar, Banner, Bio, Pronouns, Accent Color, Online Status, and Custom Status directly from Discclient.
+  - **Unlimited Client-Side Mode (Zero Nitro Limits):** Apply animated GIF banners, profile gradients, avatar borders, chat name colors, and custom badges locally — for yourself or **any other user** via right-click → **Customize Locally**, with one-click reset to Discord default.
+- **Modular 14-Plugin Registry (Vanilla Mode Ready):**
+  - Every power feature beyond vanilla Discord (*Silent Typing*, *Clean URLs*, *Local Message Edit & Delete Logger*, *Local Profile Themes*, *Exact Timestamps*, *Jump to Top*, *Lightbox Quick Image Editor*, *Free External 48px Emojis*, *Visual Formatting Mode*, *Browser Tabs*, *Favorites Hub & Pinned DMs*, *Show Hidden Channels*, *Quick ID Copy*, *Performance HUD*) can be toggled individually — or switched off together for pure Vanilla Mode.
+- **Native Desktop Messaging Experience:**
   - Single-window Discord login + multi-account switcher.
   - Drag-and-drop server reordering and smart server folders (drop one server onto another to create a folder, drop into existing folders, right-click to mute entire folders or individual servers).
-  - **Browser-style Tab System** (`Ctrl+T`, `Ctrl+W`, `Ctrl+Tab`, middle-click / `Ctrl+Click` to open servers, channels, or DMs in new tabs).
-  - **Favorites** hub (servers, group DMs, and DMs), **Pinned DMs/Groups**, **Quick Switcher** (`Ctrl+K`), **Friends**, and **Message Requests**.
-  - **Rich Messaging:** Markdown, syntax-highlighted code blocks, replies, reactions, inline voice message waveform player, clickable Image Lightbox with zoom/pan/quick canvas editor, full PNG/APNG/GIF/Lottie **Stickers** (view + searchable picker), playable **Clip Embeds** (Medal.tv, TikTok, YouTube, Streamable, Twitch), **Favorites-first GIF picker** with hover-to-favorite, 48px external emoji link mode, `@mention` & `/` slash command autocomplete, Visual Formatting Mode (`Aa`), **Silent Typing** toggle, in-channel **Search** (`Ctrl+F`), and native desktop notifications.
-  - **Rich User Profiles** (banner, badges, Markdown bio, live activity, mutuals, private notes) and full Discord-style right-click context menus.
+  - **Browser-style Tab System** (`Ctrl+T`, `Ctrl+W`, `Ctrl+Tab`, middle-click / `Ctrl+Click`), **Quick Switcher** (`Ctrl+K`), **Favorites** hub, **Pinned DMs/Groups**, **Friends**, **Message Requests**, and `Shift+Esc` **Mark All Read**.
+  - **Rich Messaging:** Markdown, syntax-highlighted code blocks, replies, reactions, inline voice message waveform player, clickable Image Lightbox with zoom/pan/quick canvas editor, full PNG/APNG/GIF/Lottie **Stickers**, playable **Clip Embeds** (Medal.tv, TikTok, YouTube, Streamable, Twitch), **Favorites-first GIF picker** with hover-to-favorite, `@mention` & `/` slash command autocomplete, in-channel **Search** (`Ctrl+F`), and full right-click context menus across users, messages, channels, servers, and folders.
 
 ## Tech Stack
 
@@ -44,9 +55,10 @@ npm run tauri build
 
 ## Documentation
 
-See [DOCS.md](./DOCS.md) for the complete architecture overview, folder structure, authentication & session storage details, Gateway & REST command reference, and roadmap.
+See [DOCS.md](./DOCS.md) for the complete architecture overview, folder structure, authentication & session storage details, customization & plugin system, Gateway & REST command reference, and roadmap.
 
 ## Roadmap
+- [x] Settings panel, Theme & Layout Studio, Live Visual Edit Mode & modular plugin system
+- [x] Two-layer profile customization & local per-user overrides
 - [ ] Member list sidebar
-- [ ] Settings panel & live CSS variable theme customizer
 - [ ] Voice & video calls + screen sharing

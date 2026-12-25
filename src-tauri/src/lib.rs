@@ -1,16 +1,20 @@
 mod auth;
 mod discord;
 mod gateway;
+mod settings;
 mod storage;
 
 use auth::{AuthError, DiscordUser};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use discord::{
-    ApplicationCommand, ChannelSummary, DmChannel, GifResult, GuildFolder, Message,
-    SlashCommandOptionInput, StickerPack, UploadFile, UserProfile,
+    AccountDetails, ApplicationCommand, AuthSessionInfo, ChannelSummary, DmChannel, GifResult,
+    GuildFolder, Message, SlashCommandOptionInput, StickerPack, UploadFile, UserConnection,
+    UserProfile,
 };
 use gateway::{GatewayManager, ReadySnapshot};
+use serde_json::Value;
+use settings::{LocalProfileOverride, ProfileOverridesMap};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::process::Command;
@@ -1172,6 +1176,167 @@ async fn download_media_file(
     Ok(target.display().to_string())
 }
 
+// --- v0.2.0: Settings, Local Overrides, Account Profile Sync, Devices & Connections ---
+
+#[tauri::command]
+fn load_client_settings(app: AppHandle) -> Result<Option<Value>, String> {
+    settings::load_settings_json(&app)
+}
+
+#[tauri::command]
+fn save_client_settings(app: AppHandle, settings: Value) -> Result<(), String> {
+    settings::save_settings_json(&app, &settings)
+}
+
+#[tauri::command]
+fn clear_local_caches(state: State<'_, AppState>) {
+    state.clear_caches();
+}
+
+#[tauri::command]
+fn load_profile_overrides(app: AppHandle) -> Result<ProfileOverridesMap, String> {
+    settings::load_profile_overrides(&app)
+}
+
+#[tauri::command]
+fn save_profile_override(
+    app: AppHandle,
+    user_id: String,
+    override_data: LocalProfileOverride,
+) -> Result<ProfileOverridesMap, String> {
+    settings::save_profile_override(&app, &user_id, override_data)
+}
+
+#[tauri::command]
+fn reset_profile_override(app: AppHandle, user_id: String) -> Result<ProfileOverridesMap, String> {
+    settings::reset_profile_override(&app, &user_id)
+}
+
+#[tauri::command]
+async fn get_account_details(state: State<'_, AppState>) -> Result<AccountDetails, String> {
+    let token = require_token(&state)?;
+    discord::fetch_account_details(&state.http, &token).await
+}
+
+#[tauri::command]
+async fn update_own_account(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    global_name: Option<String>,
+    avatar_data_uri: Option<String>,
+    banner_data_uri: Option<String>,
+) -> Result<AccountDetails, String> {
+    let token = require_token(&state)?;
+    let details = discord::update_own_account(
+        &state.http,
+        &token,
+        global_name,
+        avatar_data_uri,
+        banner_data_uri,
+    )
+    .await?;
+
+    // Sync updated display name/avatar into AppState & persisted session immediately.
+    if let Some(mut sess) = state.get_session() {
+        sess.user.global_name = details.global_name.clone();
+        sess.user.avatar_url = details.avatar_url.clone();
+        state.set_session(sess.clone());
+        let stored = StoredSession {
+            token: sess.token.clone(),
+            cookies: sess.cookies.clone(),
+            user_id: Some(sess.user.id.clone()),
+            user: Some(sess.user.clone()),
+            saved_at: Some(current_unix_timestamp()),
+        };
+        let _ = storage::save_session(&app, &stored);
+        let _ = storage::upsert_account(&app, &sess.user, &stored);
+    }
+
+    if let Ok(mut guard) = state.profile_cache.write() {
+        guard.clear();
+    }
+    Ok(details)
+}
+
+#[tauri::command]
+async fn update_own_profile(
+    state: State<'_, AppState>,
+    bio: Option<String>,
+    pronouns: Option<String>,
+    accent_color: Option<u32>,
+) -> Result<(), String> {
+    let token = require_token(&state)?;
+    discord::update_own_profile(&state.http, &token, bio, pronouns, accent_color).await?;
+    if let Ok(mut guard) = state.profile_cache.write() {
+        guard.clear();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn update_own_status(
+    state: State<'_, AppState>,
+    gw: State<'_, GatewayManager>,
+    status: String,
+    custom_text: Option<String>,
+    custom_emoji: Option<String>,
+) -> Result<(), String> {
+    let token = require_token(&state)?;
+    gw.send_presence(&status, custom_text.as_deref(), custom_emoji.as_deref());
+    discord::update_own_status_rest(
+        &state.http,
+        &token,
+        &status,
+        custom_text.as_deref(),
+        custom_emoji.as_deref(),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn get_auth_sessions(state: State<'_, AppState>) -> Result<Vec<AuthSessionInfo>, String> {
+    let token = require_token(&state)?;
+    discord::fetch_auth_sessions(&state.http, &token).await
+}
+
+#[tauri::command]
+async fn revoke_auth_session(
+    state: State<'_, AppState>,
+    session_id_hash: String,
+) -> Result<(), String> {
+    let token = require_token(&state)?;
+    discord::revoke_auth_session(&state.http, &token, &session_id_hash).await
+}
+
+#[tauri::command]
+async fn get_user_connections(state: State<'_, AppState>) -> Result<Vec<UserConnection>, String> {
+    let token = require_token(&state)?;
+    discord::fetch_user_connections(&state.http, &token).await
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn update_privacy_settings(
+    state: State<'_, AppState>,
+    explicit_content_filter: Option<u8>,
+    default_guilds_restricted: Option<bool>,
+    friend_source_all: Option<bool>,
+    friend_source_mutual_guilds: Option<bool>,
+    friend_source_mutual_friends: Option<bool>,
+) -> Result<(), String> {
+    let token = require_token(&state)?;
+    discord::update_privacy_settings(
+        &state.http,
+        &token,
+        explicit_content_filter,
+        default_guilds_restricted,
+        friend_source_all,
+        friend_source_mutual_guilds,
+        friend_source_mutual_friends,
+    )
+    .await
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -1339,6 +1504,20 @@ pub fn run() {
             leave_guild,
             set_dm_muted,
             send_desktop_notification,
+            load_client_settings,
+            save_client_settings,
+            clear_local_caches,
+            load_profile_overrides,
+            save_profile_override,
+            reset_profile_override,
+            get_account_details,
+            update_own_account,
+            update_own_profile,
+            update_own_status,
+            get_auth_sessions,
+            revoke_auth_session,
+            get_user_connections,
+            update_privacy_settings,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Discclient");

@@ -97,6 +97,14 @@ export function App() {
     setState({ status: "authenticated", user, animateEntrance: false });
   }, []);
 
+  const handleUserUpdated = useCallback((user: DiscordUser) => {
+    setState((prev) =>
+      prev.status === "authenticated"
+        ? { ...prev, user }
+        : prev
+    );
+  }, []);
+
   const handleRetryRestore = useCallback(() => {
     runSessionCheck(true);
   }, [runSessionCheck]);
@@ -114,6 +122,7 @@ export function App() {
         animateEntrance={state.animateEntrance}
         onLogout={handleLogout}
         onAccountSwitched={handleAccountSwitched}
+        onUserUpdated={handleUserUpdated}
       />
     );
   }

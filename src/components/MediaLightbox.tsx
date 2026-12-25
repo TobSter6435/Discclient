@@ -16,6 +16,7 @@ export interface LightboxImage {
 interface MediaLightboxProps {
   items: LightboxImage[];
   initialIndex: number;
+  allowEditor?: boolean;
   onClose: () => void;
 }
 
@@ -425,6 +426,7 @@ function QuickImageEditor({
 export function MediaLightbox({
   items,
   initialIndex,
+  allowEditor = true,
   onClose,
 }: MediaLightboxProps) {
   const [index, setIndex] = useState(
@@ -599,18 +601,20 @@ export function MediaLightbox({
             </>
           )}
 
-          <button
-            type="button"
-            className={
-              editing ? "lightbox-btn lightbox-btn-active" : "lightbox-btn"
-            }
-            onClick={() => {
-              resetView();
-              setEditing((prev) => !prev);
-            }}
-          >
-            {editing ? "View" : "Edit"}
-          </button>
+          {allowEditor && (
+            <button
+              type="button"
+              className={
+                editing ? "lightbox-btn lightbox-btn-active" : "lightbox-btn"
+              }
+              onClick={() => {
+                resetView();
+                setEditing((prev) => !prev);
+              }}
+            >
+              {editing ? "View" : "Edit"}
+            </button>
+          )}
 
           <button
             type="button"

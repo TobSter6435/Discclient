@@ -1,6 +1,6 @@
-# Discclient Documentation (v0.3)
+# Discclient Documentation (v0.2.0 Daily-Driver Customization)
 
-Single source of truth for Discclient's architecture, authentication, real-time Gateway, REST API commands, server management, daily-driver features, local setup, and roadmap.
+Single source of truth for Discclient's architecture, authentication, real-time Gateway, REST API commands, full customization studio, modular plugin system, local profile overrides, local setup, and roadmap.
 
 ---
 
@@ -28,16 +28,27 @@ Discclient/
 │   ├── index.css                     # Matte dark theme, CSS variables & 3-pane layout
 │   ├── components/
 │   │   ├── LoginScreen.tsx           # Minimal native welcome screen + discreet token drawer
-│   │   ├── MainShell.tsx             # 3-pane app hub, Gateway state, drafts & view routing
-│   │   ├── ServerRail.tsx            # Home button, collapsible Server Folders & server icons
-│   │   ├── Sidebar.tsx               # Home (Friends + DMs/Groups) or Server text channels + user bar
-│   │   ├── ChatView.tsx              # Rich message renderer (embeds, GIF/video, voice, reactions, stickers, code, pings)
-│   │   ├── MediaLightbox.tsx         # Full-viewport image viewer (zoom, pan, gallery, download, lazy canvas editor)
-│   │   ├── MessageComposer.tsx       # Favorites-first GIF picker, 48px emoji link mode, @mention & /slash, Silent Typing & Format Mode
-│   │   ├── UserProfileModal.tsx      # Discord-style rich user profile modal & right-click UserContextMenu
-│   │   └── FriendsView.tsx           # Online/All/Pending/Blocked tabs, Add Friend, Create Group DM
+│   │   ├── MainShell.tsx             # 3-pane app hub, Gateway state, settings/overrides hydration, wallpaper, HUD & tabs
+│   │   ├── ServerRail.tsx            # Home button, Favorites rail tab, drag-and-drop Server Folders & server menus
+│   │   ├── Sidebar.tsx               # Home (Friends, Requests, Nitro, Pinned DMs, DMs) or Server channels + status/gear user bar
+│   │   ├── ChatView.tsx              # Rich message renderer, local overrides, edit/delete logger, message context menu
+│   │   ├── MediaLightbox.tsx         # Full-viewport image viewer (zoom, pan, gallery, download, optional quick canvas editor)
+│   │   ├── MessageComposer.tsx       # Favorites-first GIF picker, stickers, 48px emoji links, @mention & /slash, Silent Typing & Format Mode
+│   │   ├── UserProfileModal.tsx      # Rich user profile modal (synced + local theme overrides) & right-click UserContextMenu
+│   │   ├── FriendsView.tsx           # Online/All/Pending/Blocked tabs, Add Friend, Create Group DM
+│   │   ├── SettingsModal.tsx         # Full-screen Discord-style Settings menu (14 tabs, honest Voice placeholder)
+│   │   ├── ThemeEditor.tsx           # Live color tokens, 4 presets, wallpaper/blur/brightness, typography, JSON import/export & live CSS
+│   │   ├── LayoutCustomizer.tsx      # Drag-and-drop toolbar & sidebar order, panel flip/width, full declutter visibility toggles
+│   │   ├── VisualEditOverlay.tsx     # Live Visual Edit Mode directly on the real client (click-to-style, drag-to-reorder, right-click navigate)
+│   │   ├── ProfileEditor.tsx         # Synced Discord profile editor, Unlimited Client-Side style & CustomizeUserModal
+│   │   ├── NitroJokePage.tsx         # "Just Kidding." Nitro easter-egg screen linking to free Theme & Profile Studio
+│   │   ├── QuickSwitcher.tsx         # Fuzzy Ctrl+K / Ctrl+T conversation/channel/server launcher
+│   │   └── Icons.tsx                 # Custom monochrome geometric SVG icon set (zero UI chrome emojis)
+│   ├── plugins/
+│   │   └── registry.ts               # Modular 14-plugin registry (Vanilla Mode toggleable) + Clean URLs + Exact Timestamps
 │   └── lib/
-│       └── api.ts                    # Typed invoke() wrappers, data types & event listeners
+│       ├── api.ts                    # Typed invoke() wrappers, data types & event listeners
+│       └── settings.ts               # ClientSettings schema, theme presets, live CSS var applier & user override resolver
 ├── src-tauri/
 │   ├── Cargo.toml                    # Rust crate manifest & dependencies
 │   ├── build.rs                      # Tauri build script
@@ -47,11 +58,12 @@ Discclient/
 │   ├── icons/                        # Application icons for desktop bundles
 │   └── src/
 │       ├── main.rs                   # Entry point (includes Wayland WebKitGTK DMABUF guard)
-│       ├── lib.rs                    # SessionState, command registration, login WebView handoff & window transitions
+│       ├── lib.rs                    # AppState, command registration, login WebView handoff & window transitions
 │       ├── auth.rs                   # Token normalization, validation (/users/@me) and avatar URL helpers
-│       ├── storage.rs                # OS keyring + AppData fallback session persistence
-│       ├── discord.rs                # Discord REST v9 client (channels, messages, multipart uploads, GIFs, DMs, friends)
-│       └── gateway.rs                # Discord Gateway v10 WebSocket + user_settings_proto guild_folders decoder
+│       ├── storage.rs                # OS keyring + AppData session, multi-account & ready_cache persistence
+│       ├── settings.rs               # Atomic 0600 persistence for AppData/settings.json & AppData/overrides.json
+│       ├── discord.rs                # Discord REST v9 client (messages, profile/account sync, devices, connections, GIFs, stickers)
+│       └── gateway.rs                # Discord Gateway v9 zlib-stream WebSocket, live op 3 presence updates & RTT ping
 ├── DOCS.md                           # This file
 └── README.md                         # Short repository overview
 ```
@@ -140,7 +152,31 @@ Discclient/
   - Message search hits outside loaded history jump seamlessly via `get_messages_around` (`GET /channels/{id}/messages?around={id}`), and a bottom-right floating toast + tactile press animations confirm every click immediately.
 - **Show Hidden Channels (`discord.rs`, `gateway.rs`, `Sidebar.tsx`, `ChatView.tsx`):** Computes `VIEW_CHANNEL` (`1 << 10`) permissions per channel from `owner_id`, `READY.merged_members` roles, `ADMINISTRATOR` (`1 << 3`), and channel `permission_overwrites`. Restricted channels appear with a `🔒` icon and a server-header toggle; clicking one shows its name, topic (if available), and a clean restricted placeholder without making `403` message requests.
 - **Pings, Unreads & Native Desktop Notifications (`MainShell.tsx`, `lib.rs`):** Renders unread pills and red mention badges on servers, folders, channels, and DMs, and dispatches native OS notifications (`notify-send` on Linux, `osascript` on macOS, PowerShell toast on Windows) on incoming DMs or pings in unmuted channels when unfocused or on another channel.
-- **Message Search & Jump Controls (`ChatView.tsx`, `discord.rs`):** Header **🔍 Search** (`Ctrl+F`) queries Discord's `/messages/search` API with instant local history fallback and jump-to-message highlighting, paired with **↑ Top** and a floating **↓ Jump to Present** pill when scrolled up.
+- **Message Search & Jump Controls (`ChatView.tsx`, `discord.rs`):** Header **Search** (`Ctrl+F`) queries Discord's `/messages/search` API with instant local history fallback and jump-to-message highlighting, paired with **Top** and a floating **Jump to Present** pill when scrolled up.
+
+---
+
+## 5.5. Daily-Driver Customization Studio, Profile Layers & Modular Plugins
+
+- **Two-Layer Profile Customization (`ProfileEditor.tsx`, `UserProfileModal.tsx`, `settings.rs`, `discord.rs`, `gateway.rs`):**
+  - **Layer A — Synced Discord Profile:** Edits Display Name (`global_name`), Avatar, Banner, Bio, Pronouns, Accent Color (`PATCH /users/@me` + `PATCH /users/@me/profile`), Online Status (`online`/`idle`/`dnd`/`invisible`), and Custom Status (synced live over Gateway op 3 Presence Update + `PATCH /users/@me/settings`), clearly labeled *"Synced to Discord"*.
+  - **Layer B — Unlimited Client-Side Style (Zero Nitro Limits):** Custom animated/GIF banner, profile theme gradient (primary + accent), avatar border/glow, chat name color, custom local badge, and bio style persisted atomically in `AppData/overrides.json` (`0600`).
+  - **Layer C — Customize Any Other User Locally:** Right-clicking any user or opening their profile exposes **Customize Locally (Client-Side)** (`CustomizeUserModal`) to override their display alias, avatar, banner, name color, avatar border, profile gradient, badge, and local note — applied live across DMs, channels, mentions, Quick Switcher, and profiles with one-click **Reset to Discord Default**.
+- **Full-Screen Settings Menu (`SettingsModal.tsx`, `ThemeEditor.tsx`, `LayoutCustomizer.tsx`, `settings.rs`):**
+  - Accessible via the bottom-left Gear icon or `Ctrl+,` (`Esc` to close), persisted atomically to `AppData/settings.json` (`0600`).
+  - **Appearance & Theme Studio:** 4 built-in presets (*Discclient Midnight*, *AMOLED Pure Black*, *Classic Discord Dark*, *Minimal Light*), 9 live color token pickers/hex inputs, custom Wallpaper URL/upload/gradient with Opacity/Blur/Brightness sliders, Font Family/Scale/Message Spacing/Border Radius/Cozy-vs-Compact density, Theme JSON Import/Export, and live hot-reloading Custom CSS.
+  - **Layout & Declutter Studio:** Server List Left/Right flip, Sidebar width slider, Drag-and-Drop Composer Toolbar & Home Sidebar Section reorderers, and individual visibility toggles for Composer buttons, Layout chrome (including the Nitro tab), and Message elements.
+  - **Live Visual Edit Mode (`VisualEditOverlay.tsx`):** Launched from Settings → Appearance/Layout (**Open Live Visual Editor**), the tab bar pencil icon, or `Ctrl+Shift+E`. Places a draggable floating toolbar directly over the real live client with **Undo (`Ctrl+Z`)**, **Hidden Elements** quick-restore, **Classic Discord Look** (1-click official Discord theme + layout preset), **Reset**, and **Done & Save**:
+    - **Hover** draws a crisp highlight frame & label badge over any tagged zone/item (`data-edit-zone` / `data-edit-item`).
+    - **Left-Click** intercepts normal UI actions and opens a context-aware floating **Inspector Popover** right next to the element (color pickers, wallpaper opacity/blur, corner radius, spacing/density, hide/show, and per-element reset).
+    - **Hold & Drag** reorders composer buttons, rearranges sidebar sections, flips the Server Rail between left/right edges with live drop zones, and drag-resizes sidebar width via a live edge handle.
+    - **Right-Click** navigates normally through servers, folders, channels, DMs, and tabs so you can preview your theme anywhere without leaving Edit Mode. First `Esc` closes the inspector; second `Esc` saves & exits.
+  - **Discord Settings Parity:** My Account (masked email/phone reveal, 2FA/Verified badges, quick status switcher, Copy ID), Privacy & Safety, Devices & Sessions (`GET /auth/sessions` + revoke), Connections (`GET /users/@me/connections`), Notifications (desktop, local subtle chime, badge style, DND suppression), Text & Images (24h time, hover spoilers, link previews), Accessibility (reduced motion, saturation slider, high-contrast borders), customizable Keybinds, Advanced (Developer Mode, Clear Local Cache, Performance HUD), and an honest **Voice & Video** placeholder with zero fake controls.
+- **Modular 14-Plugin Registry (`src/plugins/registry.ts`):**
+  - Houses every Discclient power feature beyond vanilla Discord: *Silent Typing*, *Clean URLs*, *Local Message Edit & Delete Logger*, *Local Profile Themes*, *Exact Timestamps*, *Jump to Top Button*, *Lightbox Quick Image Editor*, *Free External Emojis (48px Link Mode)*, *Visual Formatting Mode (Aa)*, *Browser-Style Tab System*, *Favorites Hub & Pinned DMs*, *Show Hidden Channels*, *Quick ID Copy*, and *Performance HUD* (live FPS + real Gateway Heartbeat ACK RTT + cached channel count).
+  - Includes one-click **Vanilla Mode (All Off)** to strip Discclient down to a pure vanilla Discord client.
+- **"Nitro" Easter-Egg Tab (`NitroJokePage.tsx`):** Sits cleanly in the Home sidebar (hideable in Layout & Declutter) and opens **"Just Kidding."**, pointing users directly to the free Theme & Profile Studio.
+- **Client Essentials:** Extracted fuzzy `QuickSwitcher` (`Ctrl+K`/`Ctrl+T`), right-click Context Menus on messages, channels, users, DMs, servers, and folders, `Shift+Esc` Mark All Read, and inline bottom-left Status Picker.
 
 ---
 
@@ -174,6 +210,10 @@ Discclient/
 | `set_user_note` / `close_dm_channel` / `block_user` / `set_dm_muted` | `{ userId / channelId, ... }` | `void` |
 | `create_channel_invite` / `update_guild_nickname` / `leave_guild` | `{ channelId / guildId, ... }` | `string` / `void` |
 | `send_desktop_notification` | `{ title, body }` | `void` |
+| `load_client_settings` / `save_client_settings` / `clear_local_caches` | `{ settings? }` | `JSON \| null` / `void` |
+| `load_profile_overrides` / `save_profile_override` / `reset_profile_override` | `{ userId?, overrideData? }` | `ProfileOverridesMap` |
+| `get_account_details` / `update_own_account` / `update_own_profile` / `update_own_status` | `{ ... }` | `AccountDetails` / `void` |
+| `get_auth_sessions` / `revoke_auth_session` / `get_user_connections` / `update_privacy_settings` | `{ ... }` | `AuthSessionInfo[]` / `UserConnection[]` / `void` |
 
 ---
 
@@ -192,8 +232,7 @@ npm run tauri build
 
 ---
 
-## 8. Next Steps (v0.4)
+## 8. Next Steps
 
 - Member list sidebar for servers.
 - Voice & video calls (WebRTC / Discord Voice Gateway) + screen sharing.
-- Settings panel & customizable CSS variable themes.
