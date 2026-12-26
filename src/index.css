@@ -11505,3 +11505,29 @@ html.app-low-power *::after {
   border-radius: 3px;
   background: var(--accent);
 }
+
+/* ============================================================================
+ * ServerRail Top-Right Voice Indicator Badge
+ * ========================================================================== */
+
+.rail-badge-voice {
+  position: absolute;
+  top: -3px;
+  right: -3px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--bg-elevated);
+  border: 2px solid var(--bg-app);
+  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  z-index: 4;
+}
+
+.rail-badge-voice.is-self {
+  background: var(--success);
+  color: #ffffff;
+}

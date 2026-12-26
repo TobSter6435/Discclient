@@ -1580,9 +1580,67 @@ async fn run_gateway_loop(
                                         );
                                     }
                                 }
+                                "READY_SUPPLEMENTAL" => {
+                                    // Discord Gateway v9/v10 user clients deliver active guild voice_states
+                                    // in READY_SUPPLEMENTAL rather than READY!
+                                    let mut added_vs: Vec<VoiceStateInfo> = Vec::new();
+                                    if let Some(guilds_arr) =
+                                        d.get("guilds").and_then(|v| v.as_array())
+                                    {
+                                        for g in guilds_arr {
+                                            let gid = g.get("id").and_then(|v| v.as_str());
+                                            if let Some(vs_arr) =
+                                                g.get("voice_states").and_then(|v| v.as_array())
+                                            {
+                                                for vs in vs_arr {
+                                                    if let Some(mut info) =
+                                                        discord::parse_voice_state(vs, gid)
+                                                    {
+                                                        if let Some(ref u) = info.user {
+                                                            user_cache
+                                                                .insert(u.id.clone(), u.clone());
+                                                        } else {
+                                                            info.user = user_cache
+                                                                .get(&info.user_id)
+                                                                .cloned();
+                                                        }
+                                                        if info.channel_id.is_some() {
+                                                            added_vs.push(info);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    eprintln!(
+                                        "[discclient::gateway] READY_SUPPLEMENTAL: {} active voice states",
+                                        added_vs.len()
+                                    );
+                                    if !added_vs.is_empty() {
+                                        if let Ok(mut snap_guard) = snapshot_store.lock() {
+                                            if let Some(ref mut snap) = *snap_guard {
+                                                for vs in &added_vs {
+                                                    snap.voice_states
+                                                        .retain(|x| x.user_id != vs.user_id);
+                                                    snap.voice_states.push(vs.clone());
+                                                }
+                                            }
+                                        }
+                                        for vs in added_vs {
+                                            emit_event(
+                                                &app,
+                                                gen,
+                                                &generation,
+                                                GatewayEvent::VoiceStateUpdate { voice_state: vs },
+                                            );
+                                        }
+                                    }
+                                }
                                 "VOICE_STATE_UPDATE" => {
                                     if let Some(mut vs) = discord::parse_voice_state(d, None) {
-                                        if vs.user.is_none() {
+                                        if let Some(ref u) = vs.user {
+                                            user_cache.insert(u.id.clone(), u.clone());
+                                        } else {
                                             vs.user = user_cache.get(&vs.user_id).cloned();
                                         }
                                         {

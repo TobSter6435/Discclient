@@ -6,8 +6,7 @@ dist/
 src-tauri/target/
 src-tauri/gen/schemas/
 
-# NixOS local dev environment
-shell.nix
+# NixOS local build artifacts
 flake.nix
 flake.lock
 .direnv/

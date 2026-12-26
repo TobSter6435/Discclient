@@ -13,7 +13,7 @@ use nnnoiseless::DenoiseState;
 use opus::{Application, Bitrate, Channels, Decoder, Encoder};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::Cursor;
 use std::net::{SocketAddr, ToSocketAddrs};
@@ -321,6 +321,7 @@ pub fn decrypt_rtp_packet(
 
     let cc = (packet[0] & 0x0f) as usize;
     let has_ext = (packet[0] & 0x10) != 0;
+    let has_padding = (packet[0] & 0x20) != 0;
     let seq = u16::from_be_bytes([packet[2], packet[3]]);
     let timestamp = u32::from_be_bytes([packet[4], packet[5], packet[6], packet[7]]);
     let ssrc = u32::from_be_bytes([packet[8], packet[9], packet[10], packet[11]]);
@@ -371,7 +372,14 @@ pub fn decrypt_rtp_packet(
     if plaintext.len() < ext_body_len {
         return Err("RTP decrypted extension body invalid".to_string());
     }
-    let opus_payload = plaintext[ext_body_len..].to_vec();
+    let mut end_idx = plaintext.len();
+    if has_padding && end_idx > ext_body_len {
+        let pad_len = plaintext[end_idx - 1] as usize;
+        if pad_len > 0 && end_idx - ext_body_len >= pad_len {
+            end_idx -= pad_len;
+        }
+    }
+    let opus_payload = plaintext[ext_body_len..end_idx].to_vec();
 
     Ok(DecryptedRtpPacket {
         ssrc,
@@ -519,6 +527,73 @@ pub fn process_rnnoise_960(denoiser: &mut DenoiseState, frame: &mut [f32; OPUS_F
         }
     }
     vad_max
+}
+
+/// Phase-continuous linear resampler carrying fractional phase & previous sample
+/// across audio callback boundaries so non-48kHz devices never crackle at block edges.
+pub struct ContinuousResampler {
+    src_rate: u32,
+    dst_rate: u32,
+    phase: f64,
+    prev_sample: f32,
+    has_prev: bool,
+}
+
+impl ContinuousResampler {
+    pub fn new(src_rate: u32, dst_rate: u32) -> Self {
+        Self {
+            src_rate: src_rate.max(1),
+            dst_rate: dst_rate.max(1),
+            phase: 0.0,
+            prev_sample: 0.0,
+            has_prev: false,
+        }
+    }
+
+    pub fn process(&mut self, input: &[f32]) -> Vec<f32> {
+        if input.is_empty() {
+            return Vec::new();
+        }
+        if self.src_rate == self.dst_rate {
+            self.prev_sample = *input.last().unwrap_or(&0.0);
+            self.has_prev = true;
+            return input.to_vec();
+        }
+
+        let step = self.src_rate as f64 / self.dst_rate as f64;
+        let est_len = ((input.len() as f64) / step).ceil() as usize + 2;
+        let mut out = Vec::with_capacity(est_len);
+
+        let n = input.len() as f64;
+        while self.phase < n {
+            let idx = self.phase.floor() as isize;
+            let frac = (self.phase - (idx as f64)) as f32;
+            let a = if idx < 0 {
+                if self.has_prev {
+                    self.prev_sample
+                } else {
+                    input[0]
+                }
+            } else {
+                input[idx as usize]
+            };
+            let b_idx = idx + 1;
+            let b = if b_idx < 0 {
+                a
+            } else if (b_idx as usize) < input.len() {
+                input[b_idx as usize]
+            } else {
+                input[input.len() - 1]
+            };
+            out.push(a + (b - a) * frac);
+            self.phase += step;
+        }
+
+        self.phase -= n;
+        self.prev_sample = input[input.len() - 1];
+        self.has_prev = true;
+        out
+    }
 }
 
 /// Linearly resamples mono `f32` audio from `src_rate` to `dst_rate`.
@@ -690,6 +765,10 @@ struct ActiveSoundboardPlay {
 struct SharedAudioMixer {
     /// Per-SSRC decoded 48kHz mono PCM queue from remote participants.
     remote_queues: HashMap<u32, VecDeque<f32>>,
+    /// Per-SSRC jitter-buffer primed flag (waits for 40ms pre-fill before playback starts).
+    remote_primed: HashSet<u32>,
+    /// Per-SSRC last output sample for smooth fade-out on brief underruns (eliminates clicks).
+    remote_last_sample: HashMap<u32, f32>,
     /// Per-SSRC dynamic compressor/limiter state for clean 100%..=400% user boosts.
     remote_boost_states: HashMap<u32, DynamicBoostState>,
     /// SSRC -> user_id mapping populated by Voice Gateway Op 5/12.
@@ -706,17 +785,23 @@ struct SharedAudioMixer {
     mic_test_queue: VecDeque<f32>,
 }
 
+/// Minimum 40ms (2 Opus frames) jitter pre-fill before starting playback for a speaker.
+const JITTER_PREFILL_SAMPLES: usize = OPUS_FRAME_SAMPLES * 2;
+
 impl SharedAudioMixer {
     fn push_remote_pcm(&mut self, ssrc: u32, pcm: &[f32]) {
         let q = self.remote_queues.entry(ssrc).or_default();
-        // Keep jitter buffer tight (~140ms max) for ultra-low latency.
-        const MAX_JITTER_SAMPLES: usize = VOICE_SAMPLE_RATE as usize / 7;
+        // Keep jitter buffer bounded (~180ms max) for low latency + glitch-free playback.
+        const MAX_JITTER_SAMPLES: usize = (VOICE_SAMPLE_RATE as usize * 18) / 100;
         if q.len() + pcm.len() > MAX_JITTER_SAMPLES {
             let drain = (q.len() + pcm.len()).saturating_sub(MAX_JITTER_SAMPLES);
             let actual = drain.min(q.len());
             q.drain(..actual);
         }
         q.extend(pcm.iter().copied());
+        if q.len() >= JITTER_PREFILL_SAMPLES {
+            self.remote_primed.insert(ssrc);
+        }
     }
 
     fn pull_outbound_soundboard(&mut self, out: &mut [f32], sb_master_vol: f32) -> bool {
@@ -753,10 +838,22 @@ impl SharedAudioMixer {
         let master = master_output_vol.clamp(0.0, 2.0);
 
         if !self_deaf {
-            let mut empty_ssrcs = Vec::new();
             for (&ssrc, queue) in &mut self.remote_queues {
+                if !self.remote_primed.contains(&ssrc) {
+                    continue;
+                }
                 if queue.is_empty() {
-                    empty_ssrcs.push(ssrc);
+                    // Smooth 64-sample fade-out from last sample to 0.0 to prevent underrun clicks.
+                    let last = self.remote_last_sample.get(&ssrc).copied().unwrap_or(0.0);
+                    if last.abs() > 1e-4 {
+                        let ramp_len = out_samples.min(64);
+                        for (i, slot) in mixed.iter_mut().take(ramp_len).enumerate() {
+                            let t = 1.0 - ((i + 1) as f32 / ramp_len as f32);
+                            *slot += last * t * master;
+                        }
+                        self.remote_last_sample.insert(ssrc, 0.0);
+                    }
+                    self.remote_primed.remove(&ssrc);
                     continue;
                 }
                 let settings = self
@@ -768,6 +865,7 @@ impl SharedAudioMixer {
                 let take = queue.len().min(out_samples);
                 if settings.muted || settings.volume <= 0.001 {
                     queue.drain(..take);
+                    self.remote_last_sample.insert(ssrc, 0.0);
                 } else {
                     let user_gain = settings.volume.clamp(0.0, 4.0);
                     let mut user_buf = Vec::with_capacity(take);
@@ -778,14 +876,21 @@ impl SharedAudioMixer {
                     }
                     let boost_state = self.remote_boost_states.entry(ssrc).or_default();
                     apply_clean_voice_boost(&mut user_buf, user_gain, boost_state);
+                    let tail = user_buf.last().copied().unwrap_or(0.0);
+                    self.remote_last_sample.insert(ssrc, tail);
                     for (slot, s) in mixed.iter_mut().zip(user_buf.into_iter()) {
                         *slot += s * master;
                     }
+                    if take < out_samples && tail.abs() > 1e-4 {
+                        let rem = (out_samples - take).min(48);
+                        for i in 0..rem {
+                            let t = 1.0 - ((i + 1) as f32 / rem as f32);
+                            mixed[take + i] += tail * t * master;
+                        }
+                        self.remote_last_sample.insert(ssrc, 0.0);
+                        self.remote_primed.remove(&ssrc);
+                    }
                 }
-            }
-            for ssrc in empty_ssrcs {
-                self.remote_queues.remove(&ssrc);
-                self.remote_boost_states.remove(&ssrc);
             }
         } else {
             // Drain incoming jitter queues while deafened so audio never plays back stale on undeafen.
@@ -851,7 +956,169 @@ enum AudioEngineCmd {
     ReloadDevices,
 }
 
+#[cfg(target_os = "linux")]
+static PULSE_INPUT_MAP: std::sync::OnceLock<Mutex<HashMap<String, String>>> =
+    std::sync::OnceLock::new();
+#[cfg(target_os = "linux")]
+static PULSE_OUTPUT_MAP: std::sync::OnceLock<Mutex<HashMap<String, String>>> =
+    std::sync::OnceLock::new();
+
+/// Parses `pactl list sources` / `pactl list sinks` output into `(Description, InternalName)` pairs.
+pub fn parse_pactl_devices(raw: &str, skip_monitors: bool) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut cur_name: Option<String> = None;
+    let mut cur_desc: Option<String> = None;
+
+    let flush = |out: &mut Vec<(String, String)>,
+                 name: &mut Option<String>,
+                 desc: &mut Option<String>| {
+        if let Some(n) = name.take() {
+            if skip_monitors && n.ends_with(".monitor") {
+                *desc = None;
+                return;
+            }
+            let d = desc
+                .take()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| n.clone());
+            out.push((d, n));
+        } else {
+            *desc = None;
+        }
+    };
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("Sink #") || trimmed.starts_with("Source #") {
+            flush(&mut out, &mut cur_name, &mut cur_desc);
+        } else if let Some(v) = trimmed.strip_prefix("Name:") {
+            cur_name = Some(v.trim().to_string());
+        } else if let Some(v) = trimmed.strip_prefix("Description:") {
+            cur_desc = Some(v.trim().to_string());
+        }
+    }
+    flush(&mut out, &mut cur_name, &mut cur_desc);
+    out
+}
+
+#[cfg(target_os = "linux")]
+fn query_linux_pulse_devices(is_input: bool) -> Vec<(String, String, bool)> {
+    let list_arg = if is_input { "sources" } else { "sinks" };
+    let def_arg = if is_input {
+        "get-default-source"
+    } else {
+        "get-default-sink"
+    };
+    let Ok(out) = std::process::Command::new("pactl")
+        .args(["list", list_arg])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let default_node = std::process::Command::new("pactl")
+        .arg(def_arg)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+
+    let raw = String::from_utf8_lossy(&out.stdout);
+    let parsed = parse_pactl_devices(&raw, is_input);
+    let map_lock = if is_input {
+        PULSE_INPUT_MAP.get_or_init(|| Mutex::new(HashMap::new()))
+    } else {
+        PULSE_OUTPUT_MAP.get_or_init(|| Mutex::new(HashMap::new()))
+    };
+    if let Ok(mut guard) = map_lock.lock() {
+        guard.clear();
+        for (desc, internal) in &parsed {
+            guard.insert(desc.clone(), internal.clone());
+        }
+    }
+    parsed
+        .into_iter()
+        .map(|(desc, internal)| {
+            let is_def = !default_node.is_empty() && internal == default_node;
+            (desc, internal, is_def)
+        })
+        .collect()
+}
+
+fn pick_preferred_output_config(device: &cpal::Device) -> Option<cpal::SupportedStreamConfig> {
+    if let Ok(configs) = device.supported_output_configs() {
+        let mut best_48k_f32 = None;
+        let mut best_48k_i16 = None;
+        for range in configs {
+            if range.min_sample_rate().0 <= VOICE_SAMPLE_RATE
+                && range.max_sample_rate().0 >= VOICE_SAMPLE_RATE
+            {
+                let cfg = range.with_sample_rate(cpal::SampleRate(VOICE_SAMPLE_RATE));
+                match cfg.sample_format() {
+                    SampleFormat::F32 if best_48k_f32.is_none() => best_48k_f32 = Some(cfg),
+                    SampleFormat::I16 if best_48k_i16.is_none() => best_48k_i16 = Some(cfg),
+                    _ => {}
+                }
+            }
+        }
+        if let Some(c) = best_48k_f32.or(best_48k_i16) {
+            return Some(c);
+        }
+    }
+    device.default_output_config().ok()
+}
+
+fn pick_preferred_input_config(device: &cpal::Device) -> Option<cpal::SupportedStreamConfig> {
+    if let Ok(configs) = device.supported_input_configs() {
+        let mut best_48k_f32 = None;
+        let mut best_48k_i16 = None;
+        for range in configs {
+            if range.min_sample_rate().0 <= VOICE_SAMPLE_RATE
+                && range.max_sample_rate().0 >= VOICE_SAMPLE_RATE
+            {
+                let cfg = range.with_sample_rate(cpal::SampleRate(VOICE_SAMPLE_RATE));
+                match cfg.sample_format() {
+                    SampleFormat::F32 if best_48k_f32.is_none() => best_48k_f32 = Some(cfg),
+                    SampleFormat::I16 if best_48k_i16.is_none() => best_48k_i16 = Some(cfg),
+                    _ => {}
+                }
+            }
+        }
+        if let Some(c) = best_48k_f32.or(best_48k_i16) {
+            return Some(c);
+        }
+    }
+    device.default_input_config().ok()
+}
+
 fn find_input_device(host: &cpal::Host, name: Option<&str>) -> Option<cpal::Device> {
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(target) = name.filter(|s| !s.is_empty() && *s != "default") {
+            let pulse_node = PULSE_INPUT_MAP
+                .get()
+                .and_then(|m| m.lock().ok())
+                .and_then(|g| g.get(target).cloned());
+            if let Some(node) = pulse_node {
+                std::env::set_var("PULSE_SOURCE", &node);
+                if let Ok(devs) = host.input_devices() {
+                    for d in devs {
+                        if matches!(d.name().ok().as_deref(), Some("pipewire" | "pulse" | "default"))
+                        {
+                            return Some(d);
+                        }
+                    }
+                }
+                return host.default_input_device();
+            }
+        } else {
+            std::env::remove_var("PULSE_SOURCE");
+        }
+    }
+
     if let Some(target) = name.filter(|s| !s.is_empty() && *s != "default") {
         if let Ok(devs) = host.input_devices() {
             for d in devs {
@@ -865,6 +1132,30 @@ fn find_input_device(host: &cpal::Host, name: Option<&str>) -> Option<cpal::Devi
 }
 
 fn find_output_device(host: &cpal::Host, name: Option<&str>) -> Option<cpal::Device> {
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(target) = name.filter(|s| !s.is_empty() && *s != "default") {
+            let pulse_node = PULSE_OUTPUT_MAP
+                .get()
+                .and_then(|m| m.lock().ok())
+                .and_then(|g| g.get(target).cloned());
+            if let Some(node) = pulse_node {
+                std::env::set_var("PULSE_SINK", &node);
+                if let Ok(devs) = host.output_devices() {
+                    for d in devs {
+                        if matches!(d.name().ok().as_deref(), Some("pipewire" | "pulse" | "default"))
+                        {
+                            return Some(d);
+                        }
+                    }
+                }
+                return host.default_output_device();
+            }
+        } else {
+            std::env::remove_var("PULSE_SINK");
+        }
+    }
+
     if let Some(target) = name.filter(|s| !s.is_empty() && *s != "default") {
         if let Ok(devs) = host.output_devices() {
             for d in devs {
@@ -885,7 +1176,7 @@ fn build_output_stream(
 ) -> Option<Stream> {
     let preferred = config.read().ok().and_then(|c| c.output_device.clone());
     let device = find_output_device(host, preferred.as_deref())?;
-    let supported = device.default_output_config().ok()?;
+    let supported = pick_preferred_output_config(&device)?;
     let out_rate = supported.sample_rate().0;
     let out_channels = supported.channels() as usize;
     let sample_format = supported.sample_format();
@@ -894,23 +1185,39 @@ fn build_output_stream(
     let cfg_clone = Arc::clone(config);
     let mixer_clone = Arc::clone(mixer);
     let deaf_clone = Arc::clone(self_deaf);
+    let mut resampler = ContinuousResampler::new(VOICE_SAMPLE_RATE, out_rate);
+    let mut out_fifo: VecDeque<f32> = VecDeque::with_capacity(4096);
 
-    let render_mono_48k = move |frames: usize| -> Vec<f32> {
-        let needed_48k = ((frames as f64 * VOICE_SAMPLE_RATE as f64) / out_rate as f64)
-            .ceil()
-            .max(1.0) as usize;
+    let mut render_mono_48k = move |frames: usize| -> Vec<f32> {
         let (out_vol, sb_vol) = cfg_clone
             .read()
             .map(|c| (c.output_volume, c.soundboard_volume))
             .unwrap_or((1.0, 0.85));
         let deaf = deaf_clone.load(Ordering::Relaxed);
-        let mono_48k = mixer_clone
-            .lock()
-            .map(|mut m| m.pull_local_mix(needed_48k, deaf, out_vol, sb_vol))
-            .unwrap_or_else(|_| vec![0.0; needed_48k]);
-        let mut resampled = resample_mono_linear(&mono_48k, VOICE_SAMPLE_RATE, out_rate);
-        resampled.resize(frames, 0.0);
-        resampled
+
+        if out_rate == VOICE_SAMPLE_RATE {
+            return mixer_clone
+                .lock()
+                .map(|mut m| m.pull_local_mix(frames, deaf, out_vol, sb_vol))
+                .unwrap_or_else(|_| vec![0.0; frames]);
+        }
+
+        while out_fifo.len() < frames {
+            let pull_48k = (((frames - out_fifo.len()) as f64 * VOICE_SAMPLE_RATE as f64)
+                / out_rate as f64)
+                .ceil()
+                .max(64.0) as usize;
+            let mono_48k = mixer_clone
+                .lock()
+                .map(|mut m| m.pull_local_mix(pull_48k, deaf, out_vol, sb_vol))
+                .unwrap_or_else(|_| vec![0.0; pull_48k]);
+            out_fifo.extend(resampler.process(&mono_48k));
+        }
+        let mut out = Vec::with_capacity(frames);
+        for _ in 0..frames {
+            out.push(out_fifo.pop_front().unwrap_or(0.0));
+        }
+        out
     };
 
     let err_fn = |err| eprintln!("[discclient::audio] output stream error: {err}");
@@ -986,7 +1293,7 @@ fn build_input_stream(
 ) -> Option<Stream> {
     let preferred = config.read().ok().and_then(|c| c.input_device.clone());
     let device = find_input_device(host, preferred.as_deref())?;
-    let supported = device.default_input_config().ok()?;
+    let supported = pick_preferred_input_config(&device)?;
     let in_rate = supported.sample_rate().0;
     let in_channels = supported.channels() as usize;
     let sample_format = supported.sample_format();
@@ -1006,6 +1313,7 @@ fn build_input_stream(
     let _ = encoder.set_bitrate(Bitrate::Bits(initial_bitrate as i32));
     let mut denoiser = DenoiseState::new();
     let mut mic_boost_state = DynamicBoostState::default();
+    let mut in_resampler = ContinuousResampler::new(in_rate, VOICE_SAMPLE_RATE);
     let mut accum_48k: Vec<f32> = Vec::with_capacity(OPUS_FRAME_SAMPLES * 4);
     let mut opus_out = vec![0u8; 4000];
     let mut agc_gain: f32 = 1.0;
@@ -1014,7 +1322,7 @@ fn build_input_stream(
     let mut last_level_emit = Instant::now() - Duration::from_millis(200);
 
     let mut process_mono_chunk = move |mono_in: &[f32]| {
-        let resampled = resample_mono_linear(mono_in, in_rate, VOICE_SAMPLE_RATE);
+        let resampled = in_resampler.process(mono_in);
         accum_48k.extend_from_slice(&resampled);
 
         while accum_48k.len() >= OPUS_FRAME_SAMPLES {
@@ -1334,7 +1642,31 @@ impl VoiceManager {
 
     pub fn list_audio_devices(&self) -> AudioDeviceList {
         let host = cpal::default_host();
-        let backend = format!("{:?}", host.id());
+        let mut backend = format!("{:?}", host.id());
+
+        // On Linux (PipeWire / PulseAudio), prefer real human-readable device descriptions
+        // from `pactl` so USB headsets, Bluetooth devices, and real mics are named accurately.
+        #[cfg(target_os = "linux")]
+        {
+            let pulse_in = query_linux_pulse_devices(true);
+            let pulse_out = query_linux_pulse_devices(false);
+            if !pulse_in.is_empty() || !pulse_out.is_empty() {
+                backend = "PipeWire / PulseAudio".to_string();
+                return AudioDeviceList {
+                    backend,
+                    sample_rate: VOICE_SAMPLE_RATE,
+                    inputs: pulse_in
+                        .into_iter()
+                        .map(|(name, _, is_default)| AudioDeviceInfo { name, is_default })
+                        .collect(),
+                    outputs: pulse_out
+                        .into_iter()
+                        .map(|(name, _, is_default)| AudioDeviceInfo { name, is_default })
+                        .collect(),
+                };
+            }
+        }
+
         let default_in = host
             .default_input_device()
             .and_then(|d| d.name().ok())
@@ -2546,10 +2878,11 @@ async fn run_voice_gateway_v8(
                                             Some(dave) => match dave.process_welcome(welcome_bytes, None) {
                                                 Ok(()) => {
                                                     let _ = dave.prepare_transition(transition_id, dave_protocol_version);
-                                                    if transition_id != 0 {
-                                                        WelcomeAction::Ready(transition_id)
-                                                    } else {
+                                                    if transition_id == 0 {
+                                                        let _ = dave.execute_transition(0);
                                                         WelcomeAction::None
+                                                    } else {
+                                                        WelcomeAction::Ready(transition_id)
                                                     }
                                                 }
                                                 Err(err) => {
@@ -2872,8 +3205,13 @@ async fn run_voice_gateway_v8(
                                                             if let Some(ref mut dave) = *guard {
                                                                 if dave.is_ready() && !dave.can_passthrough(uid) {
                                                                     passthrough = false;
-                                                                    if let Ok(plain) = dave.decrypt(uid, MediaType::AUDIO, &pkt.payload) {
-                                                                        maybe_plain = Some(plain);
+                                                                    match dave.decrypt(uid, MediaType::AUDIO, &pkt.payload) {
+                                                                        Ok(plain) => maybe_plain = Some(plain),
+                                                                        Err(err) => {
+                                                                            if rx_cnt.load(Ordering::Relaxed) <= 8 {
+                                                                                eprintln!("[discclient::voice::dave] decrypt error for uid={uid}: {err:?}");
+                                                                            }
+                                                                        }
                                                                     }
                                                                 }
                                                             }
@@ -2886,6 +3224,14 @@ async fn run_voice_gateway_v8(
                                                             continue;
                                                         }
                                                     } else {
+                                                        let dave_active = dave_rx
+                                                            .lock()
+                                                            .ok()
+                                                            .and_then(|g| g.as_ref().map(|d| d.is_ready()))
+                                                            .unwrap_or(false);
+                                                        if dave_active {
+                                                            continue;
+                                                        }
                                                         pkt.payload
                                                     };
 
@@ -2952,6 +3298,32 @@ async fn run_voice_gateway_v8(
                                             let _ = ws_write
                                                 .send(WsMessage::Binary(encode_dave_key_package(&pkg).into()))
                                                 .await;
+                                        }
+                                    }
+                                }
+                                // Op 11: Clients Connect (existing users already in this voice channel)
+                                11 => {
+                                    if let Some(uids) = d.get("user_ids").and_then(|v| v.as_array()) {
+                                        eprintln!(
+                                            "[discclient::voice] Op 11 CLIENTS_CONNECT: {} user(s) in channel",
+                                            uids.len()
+                                        );
+                                    }
+                                }
+                                // Op 12: Client Connect (maps remote user_id <-> audio_ssrc immediately!)
+                                12 => {
+                                    let audio_ssrc = d
+                                        .get("audio_ssrc")
+                                        .and_then(|v| v.as_u64())
+                                        .unwrap_or(0) as u32;
+                                    if let Some(uid) = d.get("user_id").and_then(|v| v.as_str()) {
+                                        if audio_ssrc != 0 {
+                                            if let Ok(mut m) = mixer.lock() {
+                                                m.ssrc_to_user.insert(audio_ssrc, uid.to_string());
+                                            }
+                                            eprintln!(
+                                                "[discclient::voice] Op 12 mapped audio_ssrc={audio_ssrc} -> uid={uid}"
+                                            );
                                         }
                                     }
                                 }
@@ -3273,6 +3645,21 @@ mod tests {
         assert!(chime.len() > 4000);
         let resampled = resample_mono_linear(&chime, 48_000, 44_100);
         assert!((resampled.len() as i64 - ((chime.len() as f64 * 44100.0 / 48000.0) as i64)).abs() <= 2);
+
+        // Phase-continuous resampler produces smooth output across small chunk boundaries.
+        let mut cr = ContinuousResampler::new(48_000, 44_100);
+        let mut chunked = Vec::new();
+        for chunk in chime.chunks(256) {
+            chunked.extend(cr.process(chunk));
+        }
+        assert!((chunked.len() as i64 - resampled.len() as i64).abs() <= 4);
+
+        // PipeWire / PulseAudio pactl parser extracts friendly descriptions & skips .monitor sources.
+        let sample = "Source #1\n\tName: alsa_output.pci.analog-stereo.monitor\n\tDescription: Monitor of Built-in Audio\nSource #2\n\tName: alsa_input.usb-HyperX\n\tDescription: HyperX Cloud II Wireless\n";
+        let devs = parse_pactl_devices(sample, true);
+        assert_eq!(devs.len(), 1);
+        assert_eq!(devs[0].0, "HyperX Cloud II Wireless");
+        assert_eq!(devs[0].1, "alsa_input.usb-HyperX");
     }
 
     #[test]

@@ -3560,6 +3560,18 @@ export function MainShell({
           showBrowserTabs={browserTabsOn}
           showCopyId={showCopyId}
           unreadByGuild={unreadByGuild}
+          activeVoiceGuildId={
+            voiceDiag && voiceDiag.state !== "disconnected"
+              ? voiceDiag.guild_id
+              : null
+          }
+          voiceActiveGuildIds={
+            new Set(
+              voiceStates
+                .map((vs) => vs.guild_id)
+                .filter((gid): gid is string => Boolean(gid))
+            )
+          }
           onSelectHome={handleSelectHome}
           onSelectFavorites={handleSelectFavorites}
           onSelectGuild={handleSelectGuildSync}

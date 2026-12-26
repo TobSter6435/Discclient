@@ -2,7 +2,7 @@
 
 A clean, minimal, ultra-fast, zero-telemetry Discord desktop client built with **React**, **TypeScript**, **Rust**, and **Tauri v2**.
 
-> **Status:** `v0.5.0` — Complete, self-sufficient power-user Discord replacement: Native Rust Voice Engine (**DAVE v1 E2EE** + **RNNoise** + Studio Clean Mic Boost), Voicemod Tuna Soundboard, Native Wayland Screenshare + Multi-Popouts + **OneNote-style Whiteboard**, Full **Permissions & Server Admin Suite** (Roles, Channels, Overwrites, Voice Moderation, Bans, Audit Log, Invites), **Drop-In JS Plugin SDK**, **Polls / Forums / Events / Scheduler / Translator**, **LRU Media Disk Cache**, **System Tray & Deep Links**, **Chat Exporter (HTML/MD/JSON)**, **Offline Wrapped Stats**, and **Global Command Palette (`Ctrl+Shift+P`)**.
+> **Status:** `v0.5.1` — Complete, self-sufficient power-user Discord replacement: Native Rust Voice Engine (**DAVE v1 E2EE** + **RNNoise** + Studio Clean Mic Boost + zero-crackle 48 kHz/PipeWire pipeline + live VC participant visibility & server badges), Voicemod Tuna Soundboard, Native Wayland Screenshare + Multi-Popouts + **OneNote-style Whiteboard**, Full **Permissions & Server Admin Suite** (Roles, Channels, Overwrites, Voice Moderation, Bans, Audit Log, Invites), **Drop-In JS Plugin SDK**, **Polls / Forums / Events / Scheduler / Translator**, **LRU Media Disk Cache**, **System Tray & Deep Links**, **Chat Exporter (HTML/MD/JSON)**, **Offline Wrapped Stats**, and **Global Command Palette (`Ctrl+Shift+P`)**.
 
 ## Highlights
 
@@ -14,8 +14,9 @@ A clean, minimal, ultra-fast, zero-telemetry Discord desktop client built with *
 - **Native OS & Desktop Integration (`desktop.rs`):**
   - Native Tauri v2 **System Tray** with unread/voice tooltip badge and quick menu (Show/Hide, Status switcher, Toggle Mute/Deafen, Quit), toggleable **Minimize / Close to Tray**, **Click-to-Jump OS Notifications**, atomic `AppData/window_state.json` window geometry persistence, `discclient://` & `discord://` deep links, configurable voice hotkeys (`Ctrl+Shift+M` / `Ctrl+Shift+D`), and native composer spellcheck toggle.
 - **Native Rust Voice Engine + DAVE v1 E2EE & Soundboard (`voice.rs`, `voicemod.rs`):**
-  - Discord Voice Gateway **v8** + modern AEAD RTP (`aead_xchacha20_poly1305_rtpsize` / `aead_aes256_gcm_rtpsize`) + **Discord DAVE v1 E2EE (OpenMLS via `davey`)**.
-  - Ultra-low-latency `cpal` + Opus 48 kHz audio pipeline with hot-swappable devices, **RNNoise (`nnnoiseless`)**, **Studio Clean Mic Boost (`0 dB` to `+18 dB`)**, **0%–400% Clean Per-User Volume Boost**, **Live Mic Test**, **Voicemod Tuna** (500,000+ community sounds, zero API keys), local `.mp3`/`.wav`/`.ogg` soundboard, and optional Voicemod Desktop bridge.
+  - Discord Voice Gateway **v8** (`Op 11`/`Op 12` immediate SSRC mapping) + modern AEAD RTP (`aead_xchacha20_poly1305_rtpsize` / `aead_aes256_gcm_rtpsize` with RTP padding support) + **Discord DAVE v1 E2EE (OpenMLS via `davey`)**.
+  - Live VC participant visibility via Gateway `READY_SUPPLEMENTAL` + top-right speaker badge on server icons in the server rail.
+  - Zero-crackle `cpal` + Opus native **48 kHz** audio pipeline with phase-continuous resampling fallback, 40 ms jitter pre-fill & smooth underrun fade-out, human-readable Linux PipeWire/PulseAudio device discovery & per-device routing (`pactl`), **RNNoise (`nnnoiseless`)**, **Studio Clean Mic Boost (`0 dB` to `+18 dB`)**, **0%–400% Clean Per-User Volume Boost**, **Live Mic Test**, **Voicemod Tuna** (500,000+ community sounds, zero API keys), local `.mp3`/`.wav`/`.ogg` soundboard, and optional Voicemod Desktop bridge.
 - **Screenshare, Multi-Popout Windows & OneNote-Style Whiteboard (`media_stream.rs`, `CallStage.tsx`, `WhiteboardSurface.tsx`):**
   - Native Linux Wayland capture (`grim`/`slurp` + `niri`) + independent **Multi-Popout Stream Windows** (`Always-on-Top`, Fit/Fill/Zoom, Fullscreen, Dock Back) and non-blocking call navigation.
   - Built-in **OneNote-style Whiteboard** (crisp white paper default + `Blank`/`Grid`/`Ruled`/`Dots` + Dark toggle, multi-page tabs, infinite pan & zoom, Pen, Highlighter, Stroke Eraser, Select/Move, Shapes/Arrows, Text Boxes, Sticky Notes, Laser Pointer, 60-step Undo/Redo, Copy/Save PNG, and live Pop Out relay).
@@ -52,6 +53,8 @@ A clean, minimal, ultra-fast, zero-telemetry Discord desktop client built with *
 npm install
 npm run tauri dev
 ```
+
+*(On NixOS, a ready-to-use `shell.nix` is included: run `nix-shell --run "npm run tauri dev"`.)*
 
 ### Build & Test
 ```bash

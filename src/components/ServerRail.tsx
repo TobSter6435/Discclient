@@ -13,7 +13,7 @@ import {
   GuildNotificationSettings,
   GuildSummary,
 } from "../lib/api";
-import { IconStar } from "./Icons";
+import { IconStar, IconVolume } from "./Icons";
 
 export interface GuildUnreadState {
   unread: boolean;
@@ -36,6 +36,8 @@ interface ServerRailProps {
   showBrowserTabs?: boolean;
   showCopyId?: boolean;
   unreadByGuild: Record<string, GuildUnreadState>;
+  activeVoiceGuildId?: string | null;
+  voiceActiveGuildIds?: Set<string>;
   onSelectHome: () => void;
   onSelectFavorites: () => void;
   onSelectGuild: (guildId: string, openInNewTab?: boolean) => void;
@@ -185,6 +187,8 @@ export const ServerRail = memo(function ServerRail({
   showBrowserTabs = true,
   showCopyId = true,
   unreadByGuild,
+  activeVoiceGuildId = null,
+  voiceActiveGuildIds,
   onSelectHome,
   onSelectFavorites,
   onSelectGuild,
@@ -766,6 +770,22 @@ export const ServerRail = memo(function ServerRail({
             />
           ) : (
             <span className="rail-initials">{guildInitials(guild.name)}</span>
+          )}
+          {(activeVoiceGuildId === guild.id ||
+            voiceActiveGuildIds?.has(guild.id)) && (
+            <span
+              className={`rail-badge-voice ${
+                activeVoiceGuildId === guild.id ? "is-self" : ""
+              }`}
+              title={
+                activeVoiceGuildId === guild.id
+                  ? "Connected to Voice in this server"
+                  : "Active Voice Channel in this server"
+              }
+              aria-label="Voice active"
+            >
+              <IconVolume size={10} />
+            </span>
           )}
           {mentions > 0 && (
             <span className="rail-badge" aria-label={`${mentions} mentions`}>
