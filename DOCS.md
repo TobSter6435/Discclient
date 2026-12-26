@@ -195,7 +195,9 @@ Discclient/
   - Automatic `429 Retry-After` backoff inside `discord::request_json` + Gateway `RESUME` (op 6) with `session_id` & `seq`.
   - When offline and the **Offline Action Queue** plugin is ON, outgoing messages queue in SQLite (`pending_actions`), render inline with a `Queued (Offline)` badge + **Retry / Cancel** buttons, and flush automatically in strict FIFO order on reconnect.
 - **Persistent SQLite Message Logger (`cache.rs`, `ChatView.tsx`, `SettingsModal.tsx`):**
-  - Deleted messages (`(deleted)`) and edit revision history (`(edited · history N)` interactive inline accordion with timestamps) persist across app restarts in SQLite, with a one-click **Clear Message Logs** button in Settings → Plugins.
+  - Deleted messages render in crisp crimson with a `DELETED` pill and a quick inline `×` dismiss button (which removes it from view and clears its SQLite delete log); edit revision history (`(edited · history N)` interactive inline accordion with timestamps) persists across restarts, with a one-click **Clear Message Logs** button in Settings → Plugins.
+- **Interactive Bot Message Components (`discord.rs`, `gateway.rs`, `ChatView.tsx`):**
+  - Parses Action Rows (`components`, including Components V2 nested containers/section accessories) from REST and Gateway (`MESSAGE_CREATE` / `MESSAGE_UPDATE`), renders Primary/Secondary/Success/Danger/Link buttons (with custom/unicode emoji & disabled states) and select menus, and dispatches `POST /interactions` (`type: 3`) with the live Gateway `session_id`.
 - **Upgraded Rich Links, OpenGraph & Power-User Chatting (`ChatView.tsx`, `MessageComposer.tsx`, `discord.rs`):**
   - Click-to-play facades for Medal.tv, YouTube, TikTok, Twitch, Streamable, and direct videos; SSRF-safe Rust OpenGraph fallback cards cached in SQLite when Discord provides no embed.
   - Drag-and-drop & `Ctrl+V` file uploads with **Spoiler** toggle and automatic/1-click canvas **Auto-Compression** to WebP/JPEG under Discord's 10 MB non-Nitro wall.
@@ -236,6 +238,7 @@ Discclient/
 | `toggle_reaction` | `{ channelId, messageId, emojiName, emojiId, add }` | `void` |
 | `get_application_commands` | `{ guildId, channelId }` | `ApplicationCommand[]` |
 | `invoke_slash_command` | `{ channelId, guildId, commandId, applicationId, version, name, options }` | `void` |
+| `click_message_component` | `{ channelId, guildId?, messageId, applicationId, customId, componentType, values?, messageFlags? }` | `void` |
 | `download_media_file` | `{ url?, dataBase64?, filename }` | `string` (saved file path) |
 | `get_user_profile` | `{ userId, guildId? }` | `UserProfile` |
 | `send_typing` / `ack_message` | `{ channelId, [messageId] }` | `void` |
@@ -254,10 +257,38 @@ Discclient/
 | `upsert_bookmark` / `remove_bookmark` / `list_bookmarks` | `{ entry / messageId / query? }` | `BookmarkEntry[]` / `void` |
 | `fetch_opengraph_preview` | `{ url }` | `OpenGraphMeta` |
 | `send_voice_message` | `{ channelId, audioBase64, durationSecs, waveform, replyToMessageId? }` | `Message` |
+| `list_audio_devices` / `get_voice_diagnostics` / `update_voice_config` | `{ config? }` | `AudioDeviceList` / `VoiceDiagnostics` / `void` |
+| `join_voice_channel` / `leave_voice_channel` / `set_voice_self_flags` | `{ guildId?, channelId, ... }` | `VoiceDiagnostics` |
+| `set_voice_user_audio` / `set_voice_ptt_active` / `start_mic_test` / `stop_mic_test` | `{ userId, volume, muted }` / `{ active }` | `void` |
+| `ring_dm_call` / `stop_ringing_dm_call` | `{ channelId, recipients? }` | `void` |
+| `list_soundboard_clips` / `import_soundboard_clip` / `delete_soundboard_clip` | `{ ... }` | `SoundboardClip[]` / `SoundboardClip` |
+| `play_soundboard_clip` / `stop_all_soundboard_clips` / `search_community_sounds` / `play_community_sound` | `{ clipId / query / sound, ... }` | `void` / `CommunitySound[]` / `SoundboardClip \| null` |
+| `get_guild_soundboard_sounds` / `trigger_guild_soundboard_sound` | `{ guildId? }` / `{ channelId, soundId, sourceGuildId? }` | `GuildSoundboardSound[]` / `void` |
+| `register_media_stream` / `remove_media_stream` / `list_media_streams` | `{ descriptor / streamId }` | `StreamDescriptor` / `void` / `StreamDescriptor[]` |
+| `open_stream_popout` / `close_stream_popout` / `set_popout_always_on_top` / `relay_stream_frame` / `list_capture_sources` / `start_native_screen_capture` / `stop_native_screen_capture` | `{ streamId, ... }` | `string` / `void` / `CaptureSourceInfo[]` / `StreamDescriptor` |
+| `connect_voicemod` / `disconnect_voicemod` / `get_voicemod_state` | `{ port, clientKey }` | `VoicemodState` |
+| `voicemod_select_voice` / `voicemod_play_sound` / `voicemod_stop_all_sounds` / `voicemod_toggle_feature` / `voicemod_refresh_catalog` | `{ voiceId / soundId / feature }` | `void` |
 
 ---
 
-## 7. Running, Building & Testing Locally
+## 7. v0.4.0 Voice, Video, Multi-Popout Screenshare, Soundboard & Voicemod Architecture
+
+- **Native Rust Voice Engine (`src-tauri/src/voice.rs`):**
+  - Connects to Discord Voice Gateway **v8** (`wss://<endpoint>/?v=8`), completes 74-byte UDP IP Discovery, negotiates modern AEAD RTP transport encryption (`aead_xchacha20_poly1305_rtpsize` with `aead_aes256_gcm_rtpsize` fallback; deprecated `xsalsa20_poly1305*` modes are rejected), and runs **Discord DAVE v1 End-to-End Encryption (OpenMLS via `davey`)** across Voice Gateway Opcodes 21–31 (binary MLS External Sender, Key Package, Proposals, Commit/Welcome, and epoch transitions).
+  - Runs a dedicated, hot-swappable `cpal` audio I/O thread (48 kHz mono 20 ms / 960-sample frames) with built-in **RNNoise (`nnnoiseless`)** local noise suppression, studio-grade **Clean Mic Boost (`0 dB` to `+18 dB`)** + per-user **0%–400% Clean Volume Boost** (smooth fast-attack compressor + soft-knee peak limiter running *after* RNNoise so quiet voices get loud and crisp without clipping), adaptive VAD / Push-to-Talk with configurable release delay, AGC, live speaking rings, **Live Mic Test** loopback, synthesized chimes, and real-time diagnostics.
+  - **Built-In Zero-API-Key Voicemod Tuna & Local Soundboard:** Search and play 500,000+ community sounds directly from Voicemod Tuna (`tuna-api.voicemod.net`) with zero API keys or accounts (with 1-click save to `AppData/soundboard/`), or import custom `.mp3`/`.wav`/`.ogg` clips decoded in pure Rust (`symphonia`) and mixed straight into the outgoing Opus voice stream + local preview.
+- **Video, Camera & Multi-Window Popout Streams (`src-tauri/src/media_stream.rs`, `CallStage.tsx`, `StreamPopout.tsx`, `MainShell.tsx`):**
+  - Active camera & screenshare `MediaStream` lifecycles and popout frame relays live in `MainShell.tsx`, so clicking any server, channel, DM, browser tab, or `Ctrl+K` while in a call switches immediately to that chat without dropping voice, video, screenshares, or popout windows. An unobtrusive bottom-right **Mini Call Pill** and the pinned sidebar **Voice Connection Bar** let you jump back into `CallStage` in 1 click.
+  - Clicking **Screenshare** opens one compact inline popover above the button (`720p`/`1080p`/`Source`, `15`/`30`/`60` FPS, Share System Audio, monitor/window/region selection, plus a built-in **Drawing Board (Whiteboard)** interactive canvas with Pen, Highlighter, Eraser, color swatches, brush size, dark/light background toggle, Undo, Clear, and live Pop Out relay).
+  - Clicking **Pop Out Window** spawns an independent Tauri `WebviewWindow` (`stream-popout-<stream_id>`) routed directly via `?popout_stream=<id>` in `App.tsx` (zero duplicate app shell/Gateway boot), featuring auto-hiding controls, volume/mute, Always-on-Top pin, Fit/Fill/Zoom, Fullscreen, stats pill, and seamless **Dock Back** on close.
+- **Real Voice & Video Settings (`src/components/VoiceSettings.tsx`):**
+  - Replaces the old placeholder tab in `SettingsModal.tsx`, persisting all audio/video/VAD/PTT/RNNoise/Voicemod preferences atomically in `AppData/settings.json`.
+- **Opt-In Voicemod Control API Bridge (`src-tauri/src/voicemod.rs`, `SoundboardDrawer.tsx`):**
+  - Optional local WebSocket client (`ws://127.0.0.1:<port>/v1`) for switching Voicemod voices, triggering Voicemod soundboards, and toggling *Voice Changer*, *Hear Myself*, and *Background Effects*; degrades quietly when Voicemod is not installed or running.
+
+---
+
+## 8. Running, Building & Testing Locally
 
 ```bash
 # Install dependencies and run in development mode:
@@ -272,7 +303,7 @@ npm run tauri build
 
 ---
 
-## 8. Next Steps
+## 9. Next Steps
 
 - Member list sidebar for servers.
-- Voice & video calls (WebRTC / Discord Voice Gateway) + screen sharing.
+- Direct WebRTC remote video track decoding for multi-participant remote Go Live streams.

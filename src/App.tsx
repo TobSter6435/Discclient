@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { LoginScreen } from "./components/LoginScreen";
 import { MainShell } from "./components/MainShell";
+import { StreamPopout } from "./components/StreamPopout";
 import {
   AuthError,
   DiscordUser,
@@ -26,6 +27,22 @@ function getStartupRestore(): Promise<DiscordUser | null> {
 }
 
 export function App() {
+  const searchParams = new URLSearchParams(window.location.search);
+  const popoutStreamId = searchParams.get("popout_stream");
+  if (popoutStreamId) {
+    return (
+      <StreamPopout
+        streamId={popoutStreamId}
+        title={searchParams.get("title") ?? "Stream"}
+        ownerName={searchParams.get("owner") ?? "Stream"}
+      />
+    );
+  }
+
+  return <MainApp />;
+}
+
+function MainApp() {
   const [state, setState] = useState<AppState>({ status: "loading" });
 
   const runSessionCheck = useCallback((forceFresh: boolean) => {

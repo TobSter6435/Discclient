@@ -289,8 +289,12 @@ function fileToBase64(file: File): Promise<string> {
 
 function detectAutocomplete(text: string, cursor: number): AutocompleteMode {
   const before = text.slice(0, cursor);
-  if (before.startsWith("/") && !before.includes(" ") && !before.includes("\n")) {
-    return { kind: "slash", query: before.slice(1).toLowerCase(), start: 0 };
+  if (before.startsWith("/") && !before.includes("\n")) {
+    const query = before.slice(1).toLowerCase();
+    // Allow up to 2 spaces so subcommands & subcommand groups (e.g. "/config welcome set") match live.
+    if (query.length <= 64 && query.split(" ").length <= 3) {
+      return { kind: "slash", query, start: 0 };
+    }
   }
 
   const emojiMatch = before.match(/(?:^|\s):([a-zA-Z0-9_]{2,})$/);
@@ -1217,13 +1221,13 @@ const StickerPickerPopover = memo(function StickerPickerPopover({
   );
 });
 
-export function MessageComposer({
+export const MessageComposer = memo(function MessageComposer({
   channelId,
   guildId,
   settings,
   placeholder,
-  draft,
-  onDraftChange,
+  draft: externalDraft,
+  onDraftChange: onExternalDraftChange,
   sending,
   sendError,
   onDismissError,
@@ -1248,6 +1252,61 @@ export function MessageComposer({
   onDroppedFilesConsumed,
   onNotify,
 }: MessageComposerProps) {
+  // Keep typing 100% local inside MessageComposer so every keystroke / Backspace
+  // never re-renders ChatView or the 4000-line MainShell root; sync drafts debounced.
+  const [draft, setDraftLocal] = useState(externalDraft);
+  const draftRef = useRef(externalDraft);
+  const lastSyncedExternalRef = useRef(externalDraft);
+  const draftSyncTimerRef = useRef<number | null>(null);
+  const onExternalDraftChangeRef = useRef(onExternalDraftChange);
+  onExternalDraftChangeRef.current = onExternalDraftChange;
+
+  const onDraftChange = useCallback((next: string) => {
+    draftRef.current = next;
+    setDraftLocal(next);
+    if (draftSyncTimerRef.current !== null) {
+      window.clearTimeout(draftSyncTimerRef.current);
+      draftSyncTimerRef.current = null;
+    }
+    if (next === "") {
+      lastSyncedExternalRef.current = "";
+      onExternalDraftChangeRef.current("");
+      return;
+    }
+    draftSyncTimerRef.current = window.setTimeout(() => {
+      draftSyncTimerRef.current = null;
+      lastSyncedExternalRef.current = draftRef.current;
+      onExternalDraftChangeRef.current(draftRef.current);
+    }, 400);
+  }, []);
+
+  // Load saved draft when switching channels & flush pending draft on leave/unmount.
+  useEffect(() => {
+    draftRef.current = externalDraft;
+    lastSyncedExternalRef.current = externalDraft;
+    setDraftLocal(externalDraft);
+    return () => {
+      if (draftSyncTimerRef.current !== null) {
+        window.clearTimeout(draftSyncTimerRef.current);
+        draftSyncTimerRef.current = null;
+        if (draftRef.current !== lastSyncedExternalRef.current) {
+          lastSyncedExternalRef.current = draftRef.current;
+          onExternalDraftChangeRef.current(draftRef.current);
+        }
+      }
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [channelId]);
+
+  // Accept external draft injections (e.g. "Mention user" from context menu).
+  useEffect(() => {
+    if (externalDraft !== lastSyncedExternalRef.current) {
+      draftRef.current = externalDraft;
+      lastSyncedExternalRef.current = externalDraft;
+      setDraftLocal(externalDraft);
+    }
+  }, [externalDraft]);
+
   const [attachments, setAttachments] = useState<StagedAttachment[]>([]);
   const [popover, setPopover] = useState<ActivePopover>(null);
   const [recordingVoice, setRecordingVoice] = useState(false);
@@ -1337,8 +1396,12 @@ export function MessageComposer({
   }, [onNotify]);
 
   // Guild / DM slash commands cache + active runner bar
+  const cmdScopeKey = guildId ? `guild:${guildId}` : `dm:${channelId}`;
   const [appCommands, setAppCommands] = useState<ApplicationCommand[]>([]);
-  const [commandsLoadedKey, setCommandsLoadedKey] = useState<string | null>(null);
+  const [commandsLoading, setCommandsLoading] = useState(false);
+  const [commandsError, setCommandsError] = useState<string | null>(null);
+  const loadedCmdScopeRef = useRef<string | null>(null);
+  const inFlightCmdScopeRef = useRef<string | null>(null);
   const [activeSlashCmd, setActiveSlashCmd] =
     useState<ApplicationCommand | null>(null);
   const [slashOptionValues, setSlashOptionValues] = useState<
@@ -1374,11 +1437,22 @@ export function MessageComposer({
     textareaRef.current?.focus();
   }, [channelId]);
 
+  const lastTextareaHeightRef = useRef<number>(0);
   useEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
+    // Avoid synchronous layout reflow on every single character of short single-line typing.
+    if (
+      !draft.includes("\n") &&
+      draft.length < 64 &&
+      lastTextareaHeightRef.current === 0
+    ) {
+      return;
+    }
     el.style.height = "auto";
-    el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
+    const nextH = Math.min(el.scrollHeight, 160);
+    el.style.height = `${nextH}px`;
+    lastTextareaHeightRef.current = draft.includes("\n") || draft.length >= 64 ? nextH : 0;
   }, [draft, channelId]);
 
   useEffect(() => {
@@ -1430,25 +1504,60 @@ export function MessageComposer({
     [draft, cursorPos]
   );
 
-  // Lazily fetch application slash commands when user types `/` in this guild/DM.
-  const cmdScopeKey = guildId ? `guild:${guildId}` : `dm:${channelId}`;
+  // Reset scope state when switching between servers/DMs and pre-warm server slash commands in background.
+  const loadCommandsForScope = useCallback(
+    (scope: string, gId: string | null, chId: string) => {
+      if (
+        loadedCmdScopeRef.current === scope ||
+        inFlightCmdScopeRef.current === scope
+      ) {
+        return;
+      }
+      inFlightCmdScopeRef.current = scope;
+      setCommandsLoading(true);
+      setCommandsError(null);
+      void getApplicationCommands(gId, chId)
+        .then((list) => {
+          if (inFlightCmdScopeRef.current !== scope) return;
+          inFlightCmdScopeRef.current = null;
+          loadedCmdScopeRef.current = scope;
+          setAppCommands(list);
+          setCommandsLoading(false);
+        })
+        .catch((err) => {
+          if (inFlightCmdScopeRef.current !== scope) return;
+          inFlightCmdScopeRef.current = null;
+          setAppCommands([]);
+          setCommandsLoading(false);
+          setCommandsError(formatError(err));
+        });
+    },
+    []
+  );
+
+  // Switch scope cleanly when entering a different guild or DM, and pre-warm guild commands after 200ms
+  // so typing `/` suggests server bot commands instantly in 0ms.
   useEffect(() => {
-    if (autocomplete?.kind !== "slash" || commandsLoadedKey === cmdScopeKey) {
-      return;
+    if (loadedCmdScopeRef.current !== cmdScopeKey) {
+      loadedCmdScopeRef.current = null;
+      inFlightCmdScopeRef.current = null;
+      setAppCommands([]);
+      setCommandsError(null);
+      setCommandsLoading(false);
     }
-    let cancelled = false;
-    setCommandsLoadedKey(cmdScopeKey);
-    void getApplicationCommands(guildId, channelId)
-      .then((list) => {
-        if (!cancelled) setAppCommands(list);
-      })
-      .catch(() => {
-        if (!cancelled) setAppCommands([]);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [autocomplete?.kind, channelId, cmdScopeKey, commandsLoadedKey, guildId]);
+    if (!guildId) return;
+    const timer = window.setTimeout(() => {
+      loadCommandsForScope(cmdScopeKey, guildId, channelId);
+    }, 200);
+    return () => window.clearTimeout(timer);
+  }, [cmdScopeKey, guildId, channelId, loadCommandsForScope]);
+
+  // Also fetch immediately if user types `/` before the 200ms pre-warm fires (or in DMs).
+  useEffect(() => {
+    if (autocomplete?.kind === "slash") {
+      loadCommandsForScope(cmdScopeKey, guildId, channelId);
+    }
+  }, [autocomplete?.kind, cmdScopeKey, guildId, channelId, loadCommandsForScope]);
 
   interface AcEntry {
     key: string;
@@ -1466,15 +1575,32 @@ export function MessageComposer({
     if (!autocomplete) return [];
 
     if (autocomplete.kind === "slash") {
-      const q = autocomplete.query;
-      const appMatches: AcEntry[] = appCommands
-        .filter(
-          (c) =>
-            c.name.toLowerCase().includes(q) ||
-            c.application_name.toLowerCase().includes(q)
-        )
-        .slice(0, 14)
+      const q = autocomplete.query.trim();
+      const matchedApps = appCommands.filter((c) => {
+        if (!q) return true;
+        const dn = (c.display_name || c.name).toLowerCase();
+        return (
+          dn.includes(q) ||
+          c.name.toLowerCase().includes(q) ||
+          c.application_name.toLowerCase().includes(q) ||
+          c.description.toLowerCase().includes(q)
+        );
+      });
+      if (q) {
+        matchedApps.sort((a, b) => {
+          const ad = (a.display_name || a.name).toLowerCase();
+          const bd = (b.display_name || b.name).toLowerCase();
+          const aStarts = ad.startsWith(q) ? 0 : 1;
+          const bStarts = bd.startsWith(q) ? 0 : 1;
+          if (aStarts !== bStarts) return aStarts - bStarts;
+          return ad.localeCompare(bd);
+        });
+      }
+
+      const appMatches: AcEntry[] = matchedApps
+        .slice(0, 28)
         .map((c) => {
+          const displayCmd = c.display_name || c.name;
           const optHint =
             c.options.length > 0
               ? " " +
@@ -1483,12 +1609,12 @@ export function MessageComposer({
                   .join(" ")
               : "";
           return {
-            key: `appcmd-${c.id}`,
+            key: `appcmd-${c.id}-${c.subcommand_group ?? ""}-${c.subcommand ?? ""}`,
             group: c.application_name,
-            label: `/${c.name}${optHint}`,
+            label: `/${displayCmd}${optHint}`,
             sub: c.description,
             insert: "",
-            iconUrl: null,
+            iconUrl: c.application_icon_url ?? null,
             emojiChar: null,
             colorDot: null,
             appCommand: c,
@@ -1496,7 +1622,7 @@ export function MessageComposer({
         });
 
       const localMatches: AcEntry[] = LOCAL_SLASH_COMMANDS.filter((c) =>
-        c.name.startsWith(q)
+        !q ? true : c.name.startsWith(q)
       ).map((c) => ({
         key: `cmd-${c.name}`,
         group: "Discclient",
@@ -1508,7 +1634,7 @@ export function MessageComposer({
         colorDot: null,
       }));
 
-      return [...appMatches, ...localMatches].slice(0, 18);
+      return [...appMatches, ...localMatches].slice(0, 32);
     }
 
     if (autocomplete.kind === "emoji") {
@@ -1637,11 +1763,25 @@ export function MessageComposer({
   function syncSelection() {
     const el = textareaRef.current;
     if (!el) return;
-    setCursorPos(el.selectionStart ?? 0);
-    if (el.selectionEnd > el.selectionStart) {
-      setSelection({ start: el.selectionStart, end: el.selectionEnd });
+    const start = el.selectionStart ?? 0;
+    const end = el.selectionEnd ?? start;
+    if (end > start) {
+      setCursorPos((prev) => (prev === start ? prev : start));
+      setSelection((prev) =>
+        prev && prev.start === start && prev.end === end
+          ? prev
+          : { start, end }
+      );
     } else {
-      setSelection(null);
+      if (selection !== null) setSelection(null);
+      // Only update cursorPos on selection/nav events if autocomplete could be active.
+      if (
+        draftRef.current.startsWith("/") ||
+        draftRef.current.includes("@") ||
+        draftRef.current.includes(":")
+      ) {
+        setCursorPos((prev) => (prev === start ? prev : start));
+      }
     }
   }
 
@@ -1691,6 +1831,8 @@ export function MessageComposer({
         applicationId: activeSlashCmd.application_id,
         version: activeSlashCmd.version,
         name: activeSlashCmd.name,
+        subcommandGroup: activeSlashCmd.subcommand_group ?? null,
+        subcommand: activeSlashCmd.subcommand ?? null,
         options: activeSlashCmd.options
           .map((o) => ({
             name: o.name,
@@ -2102,9 +2244,22 @@ export function MessageComposer({
       )}
 
       {/* Inline grouped slash / emoji / @mention autocomplete palette */}
-      {autocomplete && acItems.length > 0 && (
-        <div className="ac-palette" role="listbox" aria-label="Suggestions">
-          {acItems.map((item, idx) => {
+      {autocomplete &&
+        (acItems.length > 0 ||
+          (autocomplete.kind === "slash" &&
+            (commandsLoading || Boolean(commandsError)))) && (
+          <div className="ac-palette" role="listbox" aria-label="Suggestions">
+            {autocomplete.kind === "slash" && commandsLoading && (
+              <div className="ac-status-row">Loading server bot commands…</div>
+            )}
+            {autocomplete.kind === "slash" &&
+              !commandsLoading &&
+              commandsError && (
+                <div className="ac-status-row ac-status-error">
+                  Could not load bot commands: {commandsError}
+                </div>
+              )}
+            {acItems.map((item, idx) => {
             const showGroup =
               idx === 0 || acItems[idx - 1].group !== item.group;
             return (
@@ -2151,7 +2306,7 @@ export function MessageComposer({
         >
           <div className="slash-runner-top">
             <span className="slash-runner-pill">
-              /{activeSlashCmd.name}
+              /{activeSlashCmd.display_name || activeSlashCmd.name}
             </span>
             <span className="slash-runner-app">
               {activeSlashCmd.application_name}
@@ -2172,28 +2327,76 @@ export function MessageComposer({
 
           {activeSlashCmd.options.length > 0 && (
             <div className="slash-runner-options">
-              {activeSlashCmd.options.map((opt, idx) => (
-                <label key={opt.name} className="slash-opt-field">
-                  <span className="slash-opt-name">
-                    {opt.name}
-                    {opt.required && <span className="req-star">*</span>}
-                  </span>
-                  <input
-                    type="text"
-                    className="text-input slash-opt-input"
-                    value={slashOptionValues[opt.name] ?? ""}
-                    onChange={(e) =>
-                      setSlashOptionValues((prev) => ({
-                        ...prev,
-                        [opt.name]: e.target.value,
-                      }))
-                    }
-                    placeholder={opt.description || opt.name}
-                    autoFocus={idx === 0}
-                    disabled={slashRunning}
-                  />
-                </label>
-              ))}
+              {activeSlashCmd.options.map((opt, idx) => {
+                const val = slashOptionValues[opt.name] ?? "";
+                const onValChange = (next: string) =>
+                  setSlashOptionValues((prev) => ({
+                    ...prev,
+                    [opt.name]: next,
+                  }));
+
+                const hint =
+                  opt.description ||
+                  (opt.kind === 6
+                    ? "User ID or @mention"
+                    : opt.kind === 7
+                      ? "Channel ID or #channel"
+                      : opt.kind === 8
+                        ? "Role ID or @role"
+                        : opt.name);
+
+                return (
+                  <label key={opt.name} className="slash-opt-field">
+                    <span className="slash-opt-name">
+                      {opt.name}
+                      {opt.required && <span className="req-star">*</span>}
+                    </span>
+                    {opt.choices && opt.choices.length > 0 ? (
+                      <select
+                        className="text-input slash-opt-input"
+                        value={val}
+                        onChange={(e) => onValChange(e.target.value)}
+                        autoFocus={idx === 0}
+                        disabled={slashRunning}
+                      >
+                        <option value="">
+                          {opt.required ? "Select an option…" : "(optional)"}
+                        </option>
+                        {opt.choices.map((ch) => (
+                          <option key={ch.value} value={ch.value}>
+                            {ch.name}
+                          </option>
+                        ))}
+                      </select>
+                    ) : opt.kind === 5 ? (
+                      <select
+                        className="text-input slash-opt-input"
+                        value={val}
+                        onChange={(e) => onValChange(e.target.value)}
+                        autoFocus={idx === 0}
+                        disabled={slashRunning}
+                      >
+                        <option value="">
+                          {opt.required ? "True / False…" : "(optional)"}
+                        </option>
+                        <option value="true">True</option>
+                        <option value="false">False</option>
+                      </select>
+                    ) : (
+                      <input
+                        type={opt.kind === 4 || opt.kind === 10 ? "number" : "text"}
+                        step={opt.kind === 10 ? "any" : undefined}
+                        className="text-input slash-opt-input"
+                        value={val}
+                        onChange={(e) => onValChange(e.target.value)}
+                        placeholder={hint}
+                        autoFocus={idx === 0}
+                        disabled={slashRunning}
+                      />
+                    )}
+                  </label>
+                );
+              })}
             </div>
           )}
 
@@ -2215,7 +2418,9 @@ export function MessageComposer({
               className="btn-cta btn-cta-xs"
               disabled={slashRunning}
             >
-              {slashRunning ? "Running…" : `Run /${activeSlashCmd.name}`}
+              {slashRunning
+                ? "Running…"
+                : `Run /${activeSlashCmd.display_name || activeSlashCmd.name}`}
             </button>
           </div>
         </form>
@@ -2506,14 +2711,16 @@ export function MessageComposer({
           rows={1}
           value={draft}
           onChange={(e) => {
-            onDraftChange(e.target.value);
-            maybeBroadcastTyping(e.target.value);
-            setCursorPos(e.target.selectionStart ?? e.target.value.length);
-            setSelection(null);
+            const val = e.target.value;
+            onDraftChange(val);
+            maybeBroadcastTyping(val);
+            if (val.startsWith("/") || val.includes("@") || val.includes(":")) {
+              setCursorPos(e.target.selectionStart ?? val.length);
+            }
+            if (selection !== null) setSelection(null);
             if (formatMenu) setFormatMenu(null);
           }}
           onSelect={syncSelection}
-          onKeyUp={syncSelection}
           onKeyDown={handleKeyDown}
           onPaste={handlePaste}
           onContextMenu={handleTextareaContextMenu}
@@ -2895,4 +3102,4 @@ export function MessageComposer({
       )}
     </footer>
   );
-}
+});

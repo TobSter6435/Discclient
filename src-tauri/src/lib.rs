@@ -3,8 +3,11 @@ mod cache;
 mod cli;
 mod discord;
 mod gateway;
+mod media_stream;
 mod settings;
 mod storage;
+mod voice;
+mod voicemod;
 
 pub use cli::maybe_run_cli;
 
@@ -17,12 +20,17 @@ use cache::{
 };
 use discord::{
     AccountDetails, ApplicationCommand, AuthSessionInfo, ChannelSummary, DmChannel, GifResult,
-    GuildFolder, Message, SlashCommandOptionInput, StickerPack, UploadFile, UserConnection,
-    UserProfile,
+    GuildFolder, GuildSoundboardSound, Message, SlashCommandOptionInput, StickerPack, UploadFile,
+    UserConnection, UserProfile,
 };
 use gateway::{GatewayManager, ReadySnapshot};
+use media_stream::{CaptureSourceInfo, MediaStreamManager, StreamDescriptor, StreamFrameSync};
 use serde_json::Value;
 use settings::{LocalProfileOverride, ProfileOverridesMap};
+use voice::{
+    AudioDeviceList, CommunitySound, SoundboardClip, VoiceConfig, VoiceDiagnostics, VoiceManager,
+};
+use voicemod::{VoicemodManager, VoicemodState};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::process::Command;
@@ -427,8 +435,12 @@ async fn login_with_token(app: AppHandle, token: String) -> Result<DiscordUser, 
 fn logout(
     app: AppHandle,
     gw: State<'_, GatewayManager>,
+    voice: State<'_, VoiceManager>,
+    media: State<'_, MediaStreamManager>,
     state: State<'_, AppState>,
 ) -> Result<(), AuthError> {
+    media.stop_all_native_captures(&app);
+    voice.leave_channel(&app, &gw);
     gw.stop();
     state.clear_all();
     storage::clear_session(&app).map_err(AuthError::Storage)?;
@@ -804,20 +816,32 @@ fn get_cached_messages(
     channel_id: String,
     include_deleted: Option<bool>,
 ) -> Option<Vec<Message>> {
-    if let Ok(guard) = state.message_cache.read() {
-        if let Some(mem) = guard.get(&channel_id) {
-            if !mem.is_empty() {
-                return Some(mem.clone());
+    let inc_del = include_deleted.unwrap_or(false);
+    // When Message Logger is active, prefer SQLite so locally-preserved deleted messages are included.
+    if !inc_del {
+        if let Ok(guard) = state.message_cache.read() {
+            if let Some(mem) = guard.get(&channel_id) {
+                if !mem.is_empty() {
+                    return Some(mem.clone());
+                }
             }
         }
     }
-    let inc_del = include_deleted.unwrap_or(false);
     if let Ok(disk) = state.cache.get_channel_messages(&channel_id, 50, inc_del) {
         if !disk.is_empty() {
             if let Ok(mut guard) = state.message_cache.write() {
                 guard.insert(channel_id, disk.clone());
             }
             return Some(disk);
+        }
+    }
+    if inc_del {
+        if let Ok(guard) = state.message_cache.read() {
+            if let Some(mem) = guard.get(&channel_id) {
+                if !mem.is_empty() {
+                    return Some(mem.clone());
+                }
+            }
         }
     }
     None
@@ -1106,7 +1130,9 @@ async fn get_application_commands(
             .await?;
 
     if let Ok(mut guard) = state.command_cache.write() {
-        guard.insert(cache_key, cmds.clone());
+        if !cmds.is_empty() {
+            guard.insert(cache_key, cmds.clone());
+        }
     }
     Ok(cmds)
 }
@@ -1115,25 +1141,68 @@ async fn get_application_commands(
 #[allow(clippy::too_many_arguments)]
 async fn invoke_slash_command(
     state: State<'_, AppState>,
+    gw: State<'_, GatewayManager>,
     channel_id: String,
     guild_id: Option<String>,
     command_id: String,
     application_id: String,
     version: String,
     name: String,
+    subcommand_group: Option<String>,
+    subcommand: Option<String>,
     options: Vec<SlashCommandOptionInput>,
 ) -> Result<(), String> {
     let token = require_token(&state)?;
+    let session_id = gw
+        .current_session_id()
+        .unwrap_or_else(|| "discclient-session".to_string());
     discord::invoke_slash_command(
         &state.http,
         &token,
         &channel_id,
         guild_id.as_deref(),
+        &session_id,
         &command_id,
         &application_id,
         &version,
         &name,
+        subcommand_group.as_deref(),
+        subcommand.as_deref(),
         &options,
+    )
+    .await
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn click_message_component(
+    state: State<'_, AppState>,
+    gw: State<'_, GatewayManager>,
+    channel_id: String,
+    guild_id: Option<String>,
+    message_id: String,
+    application_id: String,
+    message_flags: Option<u64>,
+    component_type: u8,
+    custom_id: String,
+    values: Option<Vec<String>>,
+) -> Result<(), String> {
+    let token = require_token(&state)?;
+    let session_id = gw
+        .current_session_id()
+        .unwrap_or_else(|| "discclient-session".to_string());
+    discord::click_message_component(
+        &state.http,
+        &token,
+        &channel_id,
+        guild_id.as_deref(),
+        &message_id,
+        &application_id,
+        &session_id,
+        message_flags.unwrap_or(0),
+        component_type,
+        &custom_id,
+        values,
     )
     .await
 }
@@ -1657,10 +1726,387 @@ async fn send_voice_message(
     Ok(msg)
 }
 
+// --- v0.4: Native Voice Engine, Soundboard, Multi-Popout Media Streams & Voicemod ---
+
+#[tauri::command]
+fn list_audio_devices(voice: State<'_, VoiceManager>) -> AudioDeviceList {
+    voice.list_audio_devices()
+}
+
+#[tauri::command]
+fn get_voice_diagnostics(voice: State<'_, VoiceManager>) -> VoiceDiagnostics {
+    voice.diagnostics()
+}
+
+#[tauri::command]
+fn update_voice_config(
+    app: AppHandle,
+    voice: State<'_, VoiceManager>,
+    config: VoiceConfig,
+) {
+    voice.update_config(&app, config);
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn join_voice_channel(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    gw: State<'_, GatewayManager>,
+    voice: State<'_, VoiceManager>,
+    guild_id: Option<String>,
+    channel_id: String,
+    channel_name: String,
+    self_mute: bool,
+    self_deaf: bool,
+) -> Result<VoiceDiagnostics, String> {
+    let session = state
+        .get_session()
+        .ok_or_else(|| "Not signed in. Please sign in again.".to_string())?;
+    voice.join_channel(
+        &app,
+        &gw,
+        session.user.id,
+        guild_id,
+        channel_id,
+        channel_name,
+        self_mute,
+        self_deaf,
+    );
+    Ok(voice.diagnostics())
+}
+
+#[tauri::command]
+fn leave_voice_channel(
+    app: AppHandle,
+    gw: State<'_, GatewayManager>,
+    voice: State<'_, VoiceManager>,
+    media: State<'_, MediaStreamManager>,
+) -> VoiceDiagnostics {
+    media.stop_all_native_captures(&app);
+    voice.leave_channel(&app, &gw);
+    voice.diagnostics()
+}
+
+#[tauri::command]
+fn set_voice_self_flags(
+    app: AppHandle,
+    gw: State<'_, GatewayManager>,
+    voice: State<'_, VoiceManager>,
+    self_mute: Option<bool>,
+    self_deaf: Option<bool>,
+    self_video: Option<bool>,
+    self_stream: Option<bool>,
+) -> VoiceDiagnostics {
+    voice.update_self_flags(&app, &gw, self_mute, self_deaf, self_video, self_stream);
+    voice.diagnostics()
+}
+
+#[tauri::command]
+fn set_voice_user_audio(
+    voice: State<'_, VoiceManager>,
+    user_id: String,
+    volume: f32,
+    muted: bool,
+) {
+    voice.set_user_audio(user_id, volume, muted);
+}
+
+#[tauri::command]
+fn set_voice_ptt_active(voice: State<'_, VoiceManager>, active: bool) {
+    voice.set_ptt_active(active);
+}
+
+#[tauri::command]
+fn start_mic_test(app: AppHandle, voice: State<'_, VoiceManager>) {
+    voice.start_mic_test(app);
+}
+
+#[tauri::command]
+fn stop_mic_test(voice: State<'_, VoiceManager>) {
+    voice.stop_mic_test();
+}
+
+#[tauri::command]
+async fn ring_dm_call(
+    state: State<'_, AppState>,
+    channel_id: String,
+    recipients: Option<Vec<String>>,
+) -> Result<(), String> {
+    let token = require_token(&state)?;
+    discord::ring_dm_call(&state.http, &token, &channel_id, recipients).await
+}
+
+#[tauri::command]
+async fn stop_ringing_dm_call(
+    state: State<'_, AppState>,
+    channel_id: String,
+) -> Result<(), String> {
+    let token = require_token(&state)?;
+    discord::stop_ringing_dm_call(&state.http, &token, &channel_id).await
+}
+
+#[tauri::command]
+fn list_soundboard_clips(app: AppHandle, voice: State<'_, VoiceManager>) -> Vec<SoundboardClip> {
+    voice.list_soundboard_clips(&app)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn import_soundboard_clip(
+    app: AppHandle,
+    voice: State<'_, VoiceManager>,
+    name: String,
+    category: String,
+    icon: String,
+    file_name: String,
+    bytes_b64: String,
+    hotkey: Option<String>,
+) -> Result<SoundboardClip, String> {
+    voice.import_soundboard_clip(&app, name, category, icon, file_name, bytes_b64, hotkey)
+}
+
+#[tauri::command]
+fn delete_soundboard_clip(
+    app: AppHandle,
+    voice: State<'_, VoiceManager>,
+    clip_id: String,
+) -> Result<Vec<SoundboardClip>, String> {
+    voice.delete_soundboard_clip(&app, &clip_id)
+}
+
+#[tauri::command]
+fn play_soundboard_clip(
+    app: AppHandle,
+    voice: State<'_, VoiceManager>,
+    clip_id: String,
+    local_only: bool,
+) -> Result<(), String> {
+    voice.play_soundboard_clip(&app, &clip_id, local_only)
+}
+
+#[tauri::command]
+fn stop_all_soundboard_clips(voice: State<'_, VoiceManager>) {
+    voice.stop_all_soundboard_clips();
+}
+
+#[tauri::command]
+async fn search_community_sounds(
+    state: State<'_, AppState>,
+    query: String,
+    category: Option<String>,
+    page: Option<u32>,
+) -> Result<Vec<CommunitySound>, String> {
+    voice::search_voicemod_tuna(&state.http, &query, category.as_deref(), page.unwrap_or(1)).await
+}
+
+#[tauri::command]
+async fn play_community_sound(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    voice: State<'_, VoiceManager>,
+    sound: CommunitySound,
+    save_to_local: bool,
+    local_only: bool,
+) -> Result<Option<SoundboardClip>, String> {
+    voice
+        .play_community_sound(&app, &state.http, sound, save_to_local, local_only)
+        .await
+}
+
+#[tauri::command]
+async fn get_guild_soundboard_sounds(
+    state: State<'_, AppState>,
+    guild_id: Option<String>,
+) -> Result<Vec<GuildSoundboardSound>, String> {
+    let token = require_token(&state)?;
+    discord::fetch_guild_soundboard_sounds(&state.http, &token, guild_id.as_deref()).await
+}
+
+#[tauri::command]
+async fn trigger_guild_soundboard_sound(
+    state: State<'_, AppState>,
+    channel_id: String,
+    sound_id: String,
+    source_guild_id: Option<String>,
+) -> Result<(), String> {
+    let token = require_token(&state)?;
+    discord::send_guild_soundboard_sound(
+        &state.http,
+        &token,
+        &channel_id,
+        &sound_id,
+        source_guild_id.as_deref(),
+    )
+    .await
+}
+
+#[tauri::command]
+fn register_media_stream(
+    media: State<'_, MediaStreamManager>,
+    descriptor: StreamDescriptor,
+) -> StreamDescriptor {
+    media.register_stream(descriptor)
+}
+
+#[tauri::command]
+fn remove_media_stream(
+    app: AppHandle,
+    media: State<'_, MediaStreamManager>,
+    stream_id: String,
+) {
+    media.remove_stream(&app, &stream_id);
+}
+
+#[tauri::command]
+fn list_media_streams(media: State<'_, MediaStreamManager>) -> Vec<StreamDescriptor> {
+    media.list_streams()
+}
+
+#[tauri::command]
+fn open_stream_popout(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    media: State<'_, MediaStreamManager>,
+    stream_id: String,
+    title: String,
+    owner_name: String,
+) -> Result<String, String> {
+    let home = state.get_home_url(&app);
+    media.open_stream_popout(&app, &home, stream_id, title, owner_name)
+}
+
+#[tauri::command]
+fn close_stream_popout(
+    app: AppHandle,
+    media: State<'_, MediaStreamManager>,
+    stream_id: String,
+) -> Result<(), String> {
+    media.close_stream_popout(&app, &stream_id)
+}
+
+#[tauri::command]
+fn set_popout_always_on_top(
+    app: AppHandle,
+    media: State<'_, MediaStreamManager>,
+    stream_id: String,
+    always_on_top: bool,
+) -> Result<(), String> {
+    media.set_popout_always_on_top(&app, &stream_id, always_on_top)
+}
+
+#[tauri::command]
+fn relay_stream_frame(
+    app: AppHandle,
+    media: State<'_, MediaStreamManager>,
+    frame: StreamFrameSync,
+) {
+    media.relay_stream_frame(&app, frame);
+}
+
+#[tauri::command]
+fn list_capture_sources(media: State<'_, MediaStreamManager>) -> Vec<CaptureSourceInfo> {
+    media.list_capture_sources()
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn start_native_screen_capture(
+    app: AppHandle,
+    media: State<'_, MediaStreamManager>,
+    stream_id: String,
+    owner_user_id: String,
+    owner_name: String,
+    source_id: String,
+    resolution: String,
+    fps: u32,
+) -> Result<StreamDescriptor, String> {
+    media.start_native_screen_capture(
+        app,
+        stream_id,
+        owner_user_id,
+        owner_name,
+        source_id,
+        resolution,
+        fps,
+    )
+}
+
+#[tauri::command]
+fn stop_native_screen_capture(
+    app: AppHandle,
+    media: State<'_, MediaStreamManager>,
+    stream_id: String,
+) {
+    media.stop_native_screen_capture(&app, &stream_id);
+}
+
+#[tauri::command]
+fn connect_voicemod(
+    app: AppHandle,
+    voicemod: State<'_, VoicemodManager>,
+    port: u16,
+    client_key: String,
+) -> VoicemodState {
+    voicemod.connect(app, port, client_key);
+    voicemod.get_state()
+}
+
+#[tauri::command]
+fn disconnect_voicemod(
+    app: AppHandle,
+    voicemod: State<'_, VoicemodManager>,
+) -> VoicemodState {
+    voicemod.disconnect(&app);
+    voicemod.get_state()
+}
+
+#[tauri::command]
+fn get_voicemod_state(voicemod: State<'_, VoicemodManager>) -> VoicemodState {
+    voicemod.get_state()
+}
+
+#[tauri::command]
+fn voicemod_select_voice(
+    voicemod: State<'_, VoicemodManager>,
+    voice_id: String,
+) -> Result<(), String> {
+    voicemod.select_voice(&voice_id)
+}
+
+#[tauri::command]
+fn voicemod_play_sound(
+    voicemod: State<'_, VoicemodManager>,
+    sound_id: String,
+) -> Result<(), String> {
+    voicemod.play_sound(&sound_id)
+}
+
+#[tauri::command]
+fn voicemod_stop_all_sounds(voicemod: State<'_, VoicemodManager>) -> Result<(), String> {
+    voicemod.stop_all_sounds()
+}
+
+#[tauri::command]
+fn voicemod_toggle_feature(
+    voicemod: State<'_, VoicemodManager>,
+    feature: String,
+) -> Result<(), String> {
+    voicemod.toggle_feature(&feature)
+}
+
+#[tauri::command]
+fn voicemod_refresh_catalog(voicemod: State<'_, VoicemodManager>) -> Result<(), String> {
+    voicemod.refresh_catalog()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .manage(GatewayManager::default())
+        .manage(VoiceManager::new())
+        .manage(MediaStreamManager::default())
+        .manage(VoicemodManager::default())
         .setup(|app| {
             let cache_path = app
                 .path()
@@ -1817,6 +2263,7 @@ pub fn run() {
             toggle_reaction,
             get_application_commands,
             invoke_slash_command,
+            click_message_component,
             download_media_file,
             get_user_profile,
             send_typing,
@@ -1862,6 +2309,45 @@ pub fn run() {
             list_bookmarks,
             fetch_opengraph_preview,
             send_voice_message,
+            list_audio_devices,
+            get_voice_diagnostics,
+            update_voice_config,
+            join_voice_channel,
+            leave_voice_channel,
+            set_voice_self_flags,
+            set_voice_user_audio,
+            set_voice_ptt_active,
+            start_mic_test,
+            stop_mic_test,
+            ring_dm_call,
+            stop_ringing_dm_call,
+            list_soundboard_clips,
+            import_soundboard_clip,
+            delete_soundboard_clip,
+            play_soundboard_clip,
+            stop_all_soundboard_clips,
+            search_community_sounds,
+            play_community_sound,
+            get_guild_soundboard_sounds,
+            trigger_guild_soundboard_sound,
+            register_media_stream,
+            remove_media_stream,
+            list_media_streams,
+            open_stream_popout,
+            close_stream_popout,
+            set_popout_always_on_top,
+            relay_stream_frame,
+            list_capture_sources,
+            start_native_screen_capture,
+            stop_native_screen_capture,
+            connect_voicemod,
+            disconnect_voicemod,
+            get_voicemod_state,
+            voicemod_select_voice,
+            voicemod_play_sound,
+            voicemod_stop_all_sounds,
+            voicemod_toggle_feature,
+            voicemod_refresh_catalog,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Discclient");

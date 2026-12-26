@@ -30,22 +30,30 @@ import {
   ReadySnapshot,
   Relationship,
   SavedAccountSummary,
+  StreamDescriptor,
   UserActivity,
   UserSummary,
+  VoiceDiagnostics,
+  VoiceStateInfo,
   ackMessage,
   blockUser,
   closeDmChannel,
+  connectVoicemod,
   createChannelInvite,
   displayNameOf,
   flushOfflineActions,
   formatDmTitle,
   formatError,
+  getCachedMessages,
   getChannelMessageLogs,
   getDmAvatar,
   getFavoriteGifs,
   getGuildChannels,
+  getVoiceDiagnostics,
   isSnowflakeNewer,
+  joinVoiceChannel,
   leaveGuild,
+  leaveVoiceChannel,
   listOfflineActions,
   listSavedAccounts,
   loadClientSettings,
@@ -53,14 +61,22 @@ import {
   loginWithToken,
   logout,
   onGatewayEvent,
+  onStreamPopoutClosed,
+  onVoiceSpeaking,
+  onVoiceStatus,
   openDm,
+  openStreamPopout,
   prefetchChannelMessages,
   recordMessageDeleteLog,
   recordMessageEditLog,
+  registerMediaStream,
+  relayStreamFrame,
+  removeMediaStream,
   removeOfflineAction,
   removeRelationship,
   removeSavedAccount,
   resetProfileOverride,
+  ringDmCall,
   saveClientSettings,
   saveGuildFolders,
   saveProfileOverride,
@@ -69,19 +85,26 @@ import {
   sendMessage,
   setDmMuted,
   setUserNote,
+  setVoicePttActive,
+  setVoiceSelfFlags,
+  setVoiceUserAudio,
   startAddAccountLogin,
   startGateway,
+  startNativeScreenCapture,
   stopGateway,
+  stopNativeScreenCapture,
   switchAccount,
   toggleFavoriteGif,
   updateGuildNickname,
   updateGuildSettings,
   updateOwnStatus,
+  updateVoiceConfig,
   upsertBookmark,
 } from "../lib/api";
 import {
   ClientSettings,
   DEFAULT_SETTINGS,
+  UserVolumePref,
   applySettingsToDocument,
   isPluginOn,
   mergeClientSettings,
@@ -92,16 +115,26 @@ import {
   FastInboxDrawer,
   InboxItem,
 } from "./BookmarksAndInbox";
+import {
+  CallStage,
+  LocalMediaTile,
+  ScreenshareStartOptions,
+} from "./CallStage";
 import { ChatView } from "./ChatView";
 import { FriendsView } from "./FriendsView";
 import {
   IconBookmark,
+  IconClose,
   IconCpu,
   IconEdit,
   IconHash,
   IconInbox,
   IconMail,
+  IconMic,
+  IconMicOff,
   IconNitro,
+  IconPhoneOff,
+  IconSignal,
   IconStar,
   IconUsers,
   IconWifiOff,
@@ -112,6 +145,7 @@ import { QuickSwitcher, SwitcherEntry } from "./QuickSwitcher";
 import { GuildUnreadState, ServerRail } from "./ServerRail";
 import { SettingsModal, SettingsTabId } from "./SettingsModal";
 import { Sidebar } from "./Sidebar";
+import { SoundboardDrawer } from "./SoundboardDrawer";
 import {
   UserContextMenu,
   UserContextMenuState,
@@ -265,6 +299,8 @@ export function MainShell({
   const [deletedMessageIds, setDeletedMessageIds] = useState<
     Record<string, boolean>
   >({});
+  const deletedMessageIdsRef = useRef<Record<string, boolean>>({});
+  deletedMessageIdsRef.current = deletedMessageIds;
   const [editedMessageHistory, setEditedMessageHistory] = useState<
     Record<string, EditRevision[]>
   >({});
@@ -289,10 +325,246 @@ export function MainShell({
   } | null>(null);
   const channelMenuRef = useRef<HTMLDivElement | null>(null);
 
+  // v0.4.0: Native Rust Voice Engine, Call Stage, Multi-Popout Streams & Soundboard
+  const [voiceDiag, setVoiceDiag] = useState<VoiceDiagnostics | null>(null);
+  const [voiceStates, setVoiceStates] = useState<VoiceStateInfo[]>([]);
+  const [speakingUsers, setSpeakingUsers] = useState<Record<string, boolean>>({});
+  const [localTiles, setLocalTiles] = useState<LocalMediaTile[]>([]);
+  const [mediaError, setMediaError] = useState<string | null>(null);
+  const [poppedOutStreamIds, setPoppedOutStreamIds] = useState<Record<string, boolean>>({});
+  const [showCallStage, setShowCallStage] = useState(false);
+  const [miniPillDismissed, setMiniPillDismissed] = useState(false);
+  const [soundboardOpen, setSoundboardOpen] = useState(false);
+
+  const localTilesRef = useRef<LocalMediaTile[]>([]);
+  localTilesRef.current = localTiles;
+  const screenshareStartingRef = useRef(false);
+
+  const stopAllLocalMediaTiles = useCallback(() => {
+    setLocalTiles((prev) => {
+      for (const tile of prev) {
+        tile.stream?.getTracks().forEach((tr) => tr.stop());
+        if (tile.nativeCapture) {
+          void stopNativeScreenCapture(tile.streamId).catch(() => {});
+        } else {
+          void removeMediaStream(tile.streamId).catch(() => {});
+        }
+      }
+      return [];
+    });
+    setPoppedOutStreamIds({});
+  }, []);
+
+  // Clean up any active camera/screenshare tracks if MainShell unmounts (logout/account switch).
+  useEffect(() => {
+    return () => {
+      for (const tile of localTilesRef.current) {
+        tile.stream?.getTracks().forEach((tr) => tr.stop());
+        if (tile.nativeCapture) {
+          void stopNativeScreenCapture(tile.streamId).catch(() => {});
+        } else {
+          void removeMediaStream(tile.streamId).catch(() => {});
+        }
+      }
+    };
+  }, []);
+
+  // Sync camera/screenshare flags back to VoiceManager whenever localTiles changes.
+  useEffect(() => {
+    const camOn = localTiles.some((t) => t.kind === "camera");
+    const scrOn = localTiles.some((t) => t.kind === "screen");
+    void setVoiceSelfFlags({ selfVideo: camOn, selfStream: scrOn })
+      .then(setVoiceDiag)
+      .catch(() => {});
+  }, [localTiles]);
+
+  // Persistent frame relay for browser MediaStream popout windows (native Rust captures emit directly).
+  useEffect(() => {
+    const poppedTiles = localTiles.filter(
+      (t) => !t.nativeCapture && t.stream && poppedOutStreamIds[t.streamId]
+    );
+    if (poppedTiles.length === 0) return;
+
+    const canvas = document.createElement("canvas");
+    const ctx = canvas.getContext("2d");
+    const videoMap = new Map<string, HTMLVideoElement>();
+
+    for (const tile of poppedTiles) {
+      const v = document.createElement("video");
+      v.srcObject = tile.stream;
+      v.muted = true;
+      v.playsInline = true;
+      v.play().catch(() => {});
+      videoMap.set(tile.streamId, v);
+    }
+
+    const timer = window.setInterval(() => {
+      if (!ctx) return;
+      for (const tile of poppedTiles) {
+        const v = videoMap.get(tile.streamId);
+        if (!v || v.videoWidth === 0 || v.videoHeight === 0) continue;
+        const maxW = 1280;
+        const scale = Math.min(1, maxW / v.videoWidth);
+        const w = Math.max(2, Math.round(v.videoWidth * scale));
+        const h = Math.max(2, Math.round(v.videoHeight * scale));
+        if (canvas.width !== w || canvas.height !== h) {
+          canvas.width = w;
+          canvas.height = h;
+        }
+        ctx.drawImage(v, 0, 0, w, h);
+        const dataUrl = canvas.toDataURL("image/jpeg", 0.78);
+        void relayStreamFrame({
+          stream_id: tile.streamId,
+          data_url: dataUrl,
+          width: v.videoWidth,
+          height: v.videoHeight,
+          fps: tile.fps,
+          bitrate_kbps: tile.bitrateKbps,
+          codec: tile.codec,
+        }).catch(() => {});
+      }
+    }, 42);
+
+    return () => {
+      window.clearInterval(timer);
+      for (const v of videoMap.values()) {
+        v.pause();
+        v.srcObject = null;
+      }
+    };
+  }, [localTiles, poppedOutStreamIds]);
+
   const settingsRef = useRef<ClientSettings>(settings);
   settingsRef.current = settings;
   const ownStatusRef = useRef<string>(ownStatus);
   ownStatusRef.current = ownStatus;
+
+  // Hydrate voice diagnostics & subscribe to real-time Rust voice/popout events.
+  useEffect(() => {
+    let disposed = false;
+    getVoiceDiagnostics()
+      .then((d) => {
+        if (!disposed) setVoiceDiag(d);
+      })
+      .catch(() => {});
+
+    let unsubStatus: (() => void) | undefined;
+    let unsubSpeaking: (() => void) | undefined;
+    let unsubPopout: (() => void) | undefined;
+
+    void onVoiceStatus((d) => {
+      if (disposed) return;
+      setVoiceDiag(d);
+      if (d.state === "disconnected") {
+        setShowCallStage(false);
+        setSpeakingUsers({});
+        stopAllLocalMediaTiles();
+      }
+    }).then((fn) => {
+      if (disposed) fn();
+      else unsubStatus = fn;
+    });
+
+    void onVoiceSpeaking((ev) => {
+      if (disposed) return;
+      setSpeakingUsers((prev) => {
+        if (prev[ev.user_id] === ev.speaking) return prev;
+        return { ...prev, [ev.user_id]: ev.speaking };
+      });
+    }).then((fn) => {
+      if (disposed) fn();
+      else unsubSpeaking = fn;
+    });
+
+    void onStreamPopoutClosed(({ stream_id }) => {
+      if (disposed) return;
+      setPoppedOutStreamIds((prev) => {
+        if (!prev[stream_id]) return prev;
+        const next = { ...prev };
+        delete next[stream_id];
+        return next;
+      });
+    }).then((fn) => {
+      if (disposed) fn();
+      else unsubPopout = fn;
+    });
+
+    return () => {
+      disposed = true;
+      unsubStatus?.();
+      unsubSpeaking?.();
+      unsubPopout?.();
+    };
+  }, []);
+
+  // Push loaded voice preferences & per-user volume overrides into Rust audio engine.
+  useEffect(() => {
+    if (!settingsLoaded) return;
+    const vv = settings.voiceVideo;
+    void updateVoiceConfig({
+      input_device: vv.inputDevice === "default" ? null : vv.inputDevice,
+      output_device: vv.outputDevice === "default" ? null : vv.outputDevice,
+      input_volume: vv.inputVolume,
+      input_boost_db: vv.inputBoostDb ?? 0,
+      output_volume: vv.outputVolume,
+      input_mode: vv.inputMode,
+      vad_threshold_db: vv.vadThresholdDb,
+      vad_auto_sensitivity: vv.vadAutoSensitivity,
+      ptt_release_ms: vv.pttReleaseMs,
+      noise_suppression: vv.noiseSuppression,
+      echo_cancellation: vv.echoCancellation,
+      auto_gain_control: vv.autoGainControl,
+      attenuation: vv.attenuation,
+      soundboard_volume: vv.soundboardVolume,
+      bitrate_kbps: vv.bitrateKbps,
+    }).catch(() => {});
+
+    for (const [uid, pref] of Object.entries(vv.userVolumes ?? {})) {
+      void setVoiceUserAudio(uid, pref.volume, pref.muted).catch(() => {});
+    }
+
+    if (vv.voicemodEnabled) {
+      void connectVoicemod(vv.voicemodPort || 59129, vv.voicemodClientKey || "").catch(() => {});
+    }
+  }, [settingsLoaded, settings.voiceVideo]);
+
+  // Global Push-to-Talk keybind handler when connected in PTT mode.
+  useEffect(() => {
+    if (
+      settings.voiceVideo.inputMode !== "ptt" ||
+      !voiceDiag ||
+      voiceDiag.state === "disconnected"
+    ) {
+      return;
+    }
+    const targetCode = settings.voiceVideo.pttKeybind || "Backquote";
+    const onDown = (e: KeyboardEvent) => {
+      if (e.repeat) return;
+      if (e.code === targetCode || e.key === targetCode) {
+        void setVoicePttActive(true).catch(() => {});
+      }
+    };
+    const onUp = (e: KeyboardEvent) => {
+      if (e.code === targetCode || e.key === targetCode) {
+        void setVoicePttActive(false).catch(() => {});
+      }
+    };
+    const onBlur = () => {
+      void setVoicePttActive(false).catch(() => {});
+    };
+    window.addEventListener("keydown", onDown);
+    window.addEventListener("keyup", onUp);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      window.removeEventListener("keydown", onDown);
+      window.removeEventListener("keyup", onUp);
+      window.removeEventListener("blur", onBlur);
+    };
+  }, [
+    settings.voiceVideo.inputMode,
+    settings.voiceVideo.pttKeybind,
+    voiceDiag,
+  ]);
 
   // Hydrate settings.json and overrides.json on mount.
   useEffect(() => {
@@ -535,6 +807,8 @@ export function MainShell({
 
   const navigateView = useCallback(
     (nextView: ActiveView, openInNewTab = false) => {
+      // Never trap the user in CallStage when clicking any channel, server, DM, or Quick Switcher.
+      setShowCallStage(false);
       if (openInNewTab) {
         setTabs((prev) => {
           const existing = prev.find((t) => viewsEqual(t.view, nextView));
@@ -802,6 +1076,7 @@ export function MainShell({
     setMutedGuildIds(new Set(snap.muted_guilds ?? []));
     setGuildSettings(snap.guild_settings ?? {});
     setNotes(snap.notes ?? {});
+    setVoiceStates(snap.voice_states ?? []);
     setGatewayState("connected");
     setGatewayError(null);
   }, []);
@@ -946,10 +1221,33 @@ export function MainShell({
   );
 
   const setChannelMessages = useCallback(
-    (channelId: string, messages: Message[]) => {
-      setMessagesByChannel((prev) => ({ ...prev, [channelId]: messages }));
-      if (activeChannelIdRef.current === channelId && messages.length > 0) {
-        const last = messages[messages.length - 1];
+    (channelId: string, incoming: Message[]) => {
+      setMessagesByChannel((prev) => {
+        const loggerOn = isPluginOn(settingsRef.current, "message_logger");
+        if (!loggerOn) {
+          return { ...prev, [channelId]: incoming };
+        }
+        const existing = prev[channelId] ?? [];
+        const incomingIds = new Set(incoming.map((m) => m.id));
+        const deletedMap = deletedMessageIdsRef.current;
+        const preservedDeleted = existing.filter(
+          (m) => deletedMap[m.id] && !incomingIds.has(m.id)
+        );
+        if (preservedDeleted.length === 0) {
+          return { ...prev, [channelId]: incoming };
+        }
+        const merged = [...incoming, ...preservedDeleted].sort((a, b) => {
+          try {
+            const diff = BigInt(a.id) - BigInt(b.id);
+            return diff < 0n ? -1 : diff > 0n ? 1 : 0;
+          } catch {
+            return a.timestamp.localeCompare(b.timestamp);
+          }
+        });
+        return { ...prev, [channelId]: merged };
+      });
+      if (activeChannelIdRef.current === channelId && incoming.length > 0) {
+        const last = incoming[incoming.length - 1];
         if (!last.pending) {
           markChannelRead(channelId, last.id);
         }
@@ -980,6 +1278,20 @@ export function MainShell({
       };
     });
   }, []);
+
+  const handleDismissDeletedMessage = useCallback(
+    (channelId: string, messageId: string) => {
+      removeMessage(channelId, messageId);
+      setDeletedMessageIds((prev) => {
+        if (!prev[messageId]) return prev;
+        const next = { ...prev };
+        delete next[messageId];
+        return next;
+      });
+      void recordMessageDeleteLog(messageId, false).catch(() => {});
+    },
+    [removeMessage]
+  );
 
   const setChannelDraft = useCallback((channelId: string, value: string) => {
     setDraftsByChannel((prev) => {
@@ -1054,6 +1366,11 @@ export function MainShell({
                     event.update.embeds !== null
                       ? event.update.embeds
                       : m.embeds,
+                  components:
+                    event.update.components !== undefined &&
+                    event.update.components !== null
+                      ? event.update.components
+                      : m.components,
                 };
               }),
             };
@@ -1224,6 +1541,14 @@ export function MainShell({
           break;
         case "note_update":
           setNotes((prev) => ({ ...prev, [event.user_id]: event.note }));
+          break;
+        case "voice_state_update":
+          setVoiceStates((prev) => {
+            const vs = event.voice_state;
+            const filtered = prev.filter((item) => item.user_id !== vs.user_id);
+            if (!vs.channel_id) return filtered;
+            return [...filtered, vs];
+          });
           break;
       }
     }
@@ -1524,11 +1849,36 @@ export function MainShell({
       .then((logs) => {
         if (cancelled) return;
         if (logs.deleted_ids.length > 0) {
+          const delSet = new Set(logs.deleted_ids);
           setDeletedMessageIds((prev) => {
             const next = { ...prev };
             for (const id of logs.deleted_ids) next[id] = true;
             return next;
           });
+          if (isPluginOn(settingsRef.current, "message_logger")) {
+            void getCachedMessages(activeChannelId, true)
+              .then((cached) => {
+                if (cancelled || !cached) return;
+                const deletedRows = cached.filter((m) => delSet.has(m.id));
+                if (deletedRows.length === 0) return;
+                setMessagesByChannel((prev) => {
+                  const curr = prev[activeChannelId] ?? [];
+                  const currIds = new Set(curr.map((m) => m.id));
+                  const missing = deletedRows.filter((m) => !currIds.has(m.id));
+                  if (missing.length === 0) return prev;
+                  const merged = [...curr, ...missing].sort((a, b) => {
+                    try {
+                      const diff = BigInt(a.id) - BigInt(b.id);
+                      return diff < 0n ? -1 : diff > 0n ? 1 : 0;
+                    } catch {
+                      return a.timestamp.localeCompare(b.timestamp);
+                    }
+                  });
+                  return { ...prev, [activeChannelId]: merged };
+                });
+              })
+              .catch(() => {});
+          }
         }
         if (Object.keys(logs.edit_history).length > 0) {
           setEditedMessageHistory((prev) => ({ ...prev, ...logs.edit_history }));
@@ -2327,6 +2677,356 @@ export function MainShell({
     void handleLogout();
   }, [handleLogout]);
 
+  // --- v0.4.0: Voice Channel, DM Call, Camera/Screenshare & User Volume Handlers ---
+
+  const handleJoinVoiceChannel = useCallback(
+    (guildId: string | null, channelId: string, channelName: string) => {
+      void joinVoiceChannel({
+        guildId,
+        channelId,
+        channelName,
+        selfMute: voiceDiag?.self_mute ?? false,
+        selfDeaf: voiceDiag?.self_deaf ?? false,
+      })
+        .then((diag) => {
+          setVoiceDiag(diag);
+          setMiniPillDismissed(false);
+          setShowCallStage(true);
+          if (!guildId) {
+            void ringDmCall(channelId).catch(() => {});
+          }
+          showToast(`Joined ${channelName}`);
+        })
+        .catch((err) => showToast(formatError(err)));
+    },
+    [voiceDiag?.self_mute, voiceDiag?.self_deaf, showToast]
+  );
+
+  const handleDisconnectVoice = useCallback(() => {
+    stopAllLocalMediaTiles();
+    void leaveVoiceChannel()
+      .then((diag) => {
+        setVoiceDiag(diag);
+        setShowCallStage(false);
+        setSoundboardOpen(false);
+        showToast("Disconnected from voice");
+      })
+      .catch(() => {});
+  }, [stopAllLocalMediaTiles, showToast]);
+
+  const handleToggleVoiceMute = useCallback(() => {
+    const nextMute = !(voiceDiag?.self_mute ?? false);
+    void setVoiceSelfFlags({ selfMute: nextMute })
+      .then(setVoiceDiag)
+      .catch(() => {});
+  }, [voiceDiag?.self_mute]);
+
+  const handleToggleVoiceDeafen = useCallback(() => {
+    const nextDeaf = !(voiceDiag?.self_deaf ?? false);
+    void setVoiceSelfFlags({ selfDeaf: nextDeaf })
+      .then(setVoiceDiag)
+      .catch(() => {});
+  }, [voiceDiag?.self_deaf]);
+
+  const handleStopLocalTile = useCallback((streamId: string) => {
+    setLocalTiles((prev) => {
+      const target = prev.find((t) => t.streamId === streamId);
+      if (target) {
+        console.info(`[discclient::media] stopping local stream=${streamId}`);
+        target.stream?.getTracks().forEach((tr) => tr.stop());
+        if (target.nativeCapture) {
+          void stopNativeScreenCapture(streamId).catch(() => {});
+        } else {
+          void removeMediaStream(streamId).catch(() => {});
+        }
+      }
+      return prev.filter((t) => t.streamId !== streamId);
+    });
+    setPoppedOutStreamIds((prev) => {
+      if (!prev[streamId]) return prev;
+      const next = { ...prev };
+      delete next[streamId];
+      return next;
+    });
+  }, []);
+
+  const handleToggleCamera = useCallback(async () => {
+    setMediaError(null);
+    const existing = localTilesRef.current.find((t) => t.kind === "camera");
+    if (existing) {
+      handleStopLocalTile(existing.streamId);
+      return;
+    }
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setMediaError("Camera access is not available in this WebView.");
+      return;
+    }
+    try {
+      const camDev = settingsRef.current.voiceVideo.cameraDevice;
+      const constraints: MediaTrackConstraints =
+        camDev && camDev !== "default"
+          ? {
+              deviceId: { exact: camDev },
+              width: { ideal: 1280 },
+              height: { ideal: 720 },
+              frameRate: { ideal: 30 },
+            }
+          : {
+              width: { ideal: 1280 },
+              height: { ideal: 720 },
+              frameRate: { ideal: 30 },
+            };
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: constraints,
+        audio: false,
+      });
+      const streamId = `cam-${user.id}`;
+      const track = stream.getVideoTracks()[0];
+      const trackSettings = track?.getSettings();
+      const resLabel = trackSettings?.height ? `${trackSettings.height}p` : "720p";
+      const fpsVal = Math.round(trackSettings?.frameRate ?? 30);
+
+      console.info(
+        `[discclient::media] camera started label="${track?.label ?? "Camera"}" dims=${trackSettings?.width ?? "?"}x${trackSettings?.height ?? "?"} fps=${fpsVal}`
+      );
+      track?.addEventListener("ended", () => handleStopLocalTile(streamId));
+
+      const tile: LocalMediaTile = {
+        streamId,
+        ownerUserId: user.id,
+        ownerName: displayNameOf(user),
+        title: track?.label || "Camera",
+        kind: "camera",
+        stream,
+        resolution: resLabel,
+        fps: fpsVal,
+        bitrateKbps: 1800,
+        codec: "VP8",
+        hasAudio: false,
+      };
+      setLocalTiles((prev) => [...prev.filter((t) => t.kind !== "camera"), tile]);
+
+      const desc: StreamDescriptor = {
+        stream_id: streamId,
+        owner_user_id: user.id,
+        owner_name: tile.ownerName,
+        title: tile.title,
+        kind: "camera",
+        resolution: resLabel,
+        fps: fpsVal,
+        bitrate_kbps: 1800,
+        codec: "VP8",
+        has_audio: false,
+        popped_out: false,
+      };
+      void registerMediaStream(desc).catch(() => {});
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Could not start camera.";
+      console.error("[discclient::media] camera error:", err);
+      setMediaError(msg);
+      showToast(msg);
+    }
+  }, [handleStopLocalTile, showToast, user]);
+
+  const handleStartScreenshare = useCallback(
+    async (opts: ScreenshareStartOptions) => {
+      if (screenshareStartingRef.current) return;
+      screenshareStartingRef.current = true;
+      setMediaError(null);
+
+      try {
+        const streamId = `screen-${user.id}`;
+        // Built-in interactive Drawing Board (Whiteboard)
+        if (opts.backend === "whiteboard") {
+          const boardStreamId = `whiteboard-${user.id}`;
+          const tile: LocalMediaTile = {
+            streamId: boardStreamId,
+            ownerUserId: user.id,
+            ownerName: displayNameOf(user),
+            title: "Drawing Board",
+            kind: "screen",
+            stream: null,
+            nativeCapture: false,
+            whiteboard: true,
+            resolution: "1280×720",
+            fps: 60,
+            bitrateKbps: 2200,
+            codec: "Canvas",
+            hasAudio: false,
+          };
+          setLocalTiles((prev) => [
+            ...prev.filter((t) => t.kind !== "screen"),
+            tile,
+          ]);
+          void registerMediaStream({
+            stream_id: boardStreamId,
+            owner_user_id: user.id,
+            owner_name: tile.ownerName,
+            title: tile.title,
+            kind: "screen",
+            resolution: tile.resolution,
+            fps: tile.fps,
+            bitrate_kbps: tile.bitrateKbps,
+            codec: tile.codec,
+            has_audio: false,
+            popped_out: false,
+          }).catch(() => {});
+          showToast("Drawing Board opened — draw right inside the call stage");
+          return;
+        }
+
+        // Native Rust screen capture (Wayland `grim`/`slurp` on Linux — bypasses WebKitGTK getDisplayMedia block!)
+        if (opts.backend === "wayland-grim") {
+          const desc = await startNativeScreenCapture({
+            streamId,
+            ownerUserId: user.id,
+            ownerName: displayNameOf(user),
+            sourceId: opts.sourceId,
+            resolution: opts.resolution,
+            fps: opts.fps,
+          });
+          const tile: LocalMediaTile = {
+            streamId: desc.stream_id,
+            ownerUserId: desc.owner_user_id,
+            ownerName: desc.owner_name,
+            title: desc.title,
+            kind: "screen",
+            stream: null,
+            nativeCapture: true,
+            resolution: desc.resolution,
+            fps: desc.fps,
+            bitrateKbps: desc.bitrate_kbps,
+            codec: desc.codec,
+            hasAudio: desc.has_audio,
+          };
+          setLocalTiles((prev) => [
+            ...prev.filter((t) => t.kind !== "screen"),
+            tile,
+          ]);
+          showToast(`Screensharing ${desc.title}`);
+          return;
+        }
+
+        if (!navigator.mediaDevices?.getDisplayMedia) {
+          throw new Error(
+            "Screen capture is unavailable in this WebView build. On Linux Wayland, install `grim` (and `slurp`) for native capture."
+          );
+        }
+
+        const videoOpts: MediaTrackConstraints = {
+          frameRate: { ideal: opts.fps, max: opts.fps },
+        };
+        if (opts.resolution === "720p") {
+          videoOpts.width = { ideal: 1280 };
+          videoOpts.height = { ideal: 720 };
+        } else if (opts.resolution === "1080p") {
+          videoOpts.width = { ideal: 1920 };
+          videoOpts.height = { ideal: 1080 };
+        }
+
+        const stream = await navigator.mediaDevices.getDisplayMedia({
+          video: videoOpts,
+          audio: opts.shareAudio,
+        });
+        const track = stream.getVideoTracks()[0];
+        if (!track || track.readyState !== "live") {
+          stream.getTracks().forEach((tr) => tr.stop());
+          throw new Error("Capture source did not provide a live video track.");
+        }
+
+        const trackSettings = track.getSettings();
+        const label = track.label || "Screen Share";
+        const resLabel = trackSettings.height
+          ? `${trackSettings.height}p`
+          : opts.resolution;
+        const actualFps = Math.round(trackSettings.frameRate ?? opts.fps);
+        const hasAudio = stream.getAudioTracks().length > 0;
+
+        track.addEventListener("ended", () => handleStopLocalTile(streamId));
+
+        const tile: LocalMediaTile = {
+          streamId,
+          ownerUserId: user.id,
+          ownerName: displayNameOf(user),
+          title: label,
+          kind: "screen",
+          stream,
+          nativeCapture: false,
+          resolution: resLabel,
+          fps: actualFps,
+          bitrateKbps: opts.resolution === "720p" ? 2500 : 4800,
+          codec: "VP9",
+          hasAudio,
+        };
+        setLocalTiles((prev) => [
+          ...prev.filter((t) => t.kind !== "screen"),
+          tile,
+        ]);
+
+        void registerMediaStream({
+          stream_id: streamId,
+          owner_user_id: user.id,
+          owner_name: tile.ownerName,
+          title: tile.title,
+          kind: "screen",
+          resolution: resLabel,
+          fps: actualFps,
+          bitrate_kbps: tile.bitrateKbps,
+          codec: "VP9",
+          has_audio: hasAudio,
+          popped_out: false,
+        }).catch(() => {});
+        showToast(`Screensharing ${label}`);
+      } catch (err) {
+        const msg = formatError(err);
+        if (msg.toLowerCase().includes("cancelled")) {
+          return;
+        }
+        console.error("[discclient::media] screenshare error:", err);
+        setMediaError(msg);
+        showToast(msg);
+      } finally {
+        screenshareStartingRef.current = false;
+      }
+    },
+    [handleStopLocalTile, showToast, user]
+  );
+
+  const handlePopoutStream = useCallback(
+    (tile: { streamId: string; title: string; ownerName: string }) => {
+      void openStreamPopout({
+        streamId: tile.streamId,
+        title: tile.title,
+        ownerName: tile.ownerName,
+      })
+        .then(() => {
+          setPoppedOutStreamIds((prev) => ({ ...prev, [tile.streamId]: true }));
+        })
+        .catch((err) => {
+          const msg = formatError(err);
+          setMediaError(msg);
+          showToast(msg);
+        });
+    },
+    [showToast]
+  );
+
+  const handleUpdateVoiceUserVolume = useCallback(
+    (targetUserId: string, pref: UserVolumePref) => {
+      setSettings((prev) => ({
+        ...prev,
+        voiceVideo: {
+          ...prev.voiceVideo,
+          userVolumes: {
+            ...prev.voiceVideo.userVolumes,
+            [targetUserId]: pref,
+          },
+        },
+      }));
+    },
+    []
+  );
+
   const guildChannelsByGuildId = useMemo(() => {
     const out: Record<string, ChannelSummary[]> = {};
     for (const g of guilds) {
@@ -2610,6 +3310,18 @@ export function MainShell({
           onOpenUserProfile={handleOpenUserProfile}
           onOpenDmContextMenu={handleOpenDmContextMenu}
           onOpenChannelContextMenu={handleOpenChannelContextMenu}
+          voiceDiag={voiceDiag}
+          voiceStates={voiceStates}
+          speakingUsers={speakingUsers}
+          showingCallStage={showCallStage}
+          onJoinVoiceChannel={handleJoinVoiceChannel}
+          onOpenCallStage={() => setShowCallStage((prev) => !prev)}
+          onToggleVoiceMute={handleToggleVoiceMute}
+          onToggleVoiceDeafen={handleToggleVoiceDeafen}
+          onToggleCamera={() => void handleToggleCamera()}
+          onToggleSoundboard={() => setSoundboardOpen((prev) => !prev)}
+          onDisconnectVoice={handleDisconnectVoice}
+          onUpdateVoiceUserVolume={handleUpdateVoiceUserVolume}
         />
       )}
 
@@ -2642,7 +3354,10 @@ export function MainShell({
                         ? "browser-tab browser-tab-active"
                         : "browser-tab"
                     }
-                    onClick={() => setActiveTabId(tab.id)}
+                    onClick={() => {
+                      setShowCallStage(false);
+                      setActiveTabId(tab.id);
+                    }}
                     onAuxClick={(e) => {
                       if (e.button === 1 && tabs.length > 1) {
                         e.preventDefault();
@@ -2652,6 +3367,7 @@ export function MainShell({
                     onKeyDown={(e) => {
                       if (e.key === "Enter" || e.key === " ") {
                         e.preventDefault();
+                        setShowCallStage(false);
                         setActiveTabId(tab.id);
                       }
                     }}
@@ -2791,7 +3507,38 @@ export function MainShell({
           </div>
         )}
 
-        {view.kind === "friends" ? (
+        {showCallStage && voiceDiag && voiceDiag.state !== "disconnected" ? (
+          <CallStage
+            currentUser={user}
+            channelName={voiceDiag.channel_name || "Voice Channel"}
+            voiceDiag={voiceDiag}
+            participants={voiceStates.filter(
+              (vs) => vs.channel_id === voiceDiag.channel_id
+            )}
+            speakingUsers={speakingUsers}
+            localTiles={localTiles}
+            mediaError={mediaError}
+            poppedOutStreamIds={poppedOutStreamIds}
+            voicePrefs={settings.voiceVideo}
+            onClearMediaError={() => setMediaError(null)}
+            onUpdateVoicePrefs={(patch) =>
+              setSettings((prev) => ({
+                ...prev,
+                voiceVideo: { ...prev.voiceVideo, ...patch },
+              }))
+            }
+            onUpdateUserVolume={handleUpdateVoiceUserVolume}
+            onToggleMute={handleToggleVoiceMute}
+            onToggleDeafen={handleToggleVoiceDeafen}
+            onToggleCamera={() => void handleToggleCamera()}
+            onStartScreenshare={(opts) => void handleStartScreenshare(opts)}
+            onStopLocalTile={handleStopLocalTile}
+            onPopoutStream={handlePopoutStream}
+            onToggleSoundboard={() => setSoundboardOpen((prev) => !prev)}
+            onDisconnect={handleDisconnectVoice}
+            onCloseStageView={() => setShowCallStage(false)}
+          />
+        ) : view.kind === "friends" ? (
           <FriendsView
             relationships={relationships}
             presences={presences}
@@ -3046,6 +3793,7 @@ export function MainShell({
                   }
                   onCancelQueuedAction={handleCancelQueuedAction}
                   onOfflineActionQueued={refreshOfflineQueue}
+                  onDismissDeletedMessage={handleDismissDeletedMessage}
                   onNotify={showToast}
                 />
               ) : activeGuildChannel ? (
@@ -3096,6 +3844,7 @@ export function MainShell({
                   }
                   onCancelQueuedAction={handleCancelQueuedAction}
                   onOfflineActionQueued={refreshOfflineQueue}
+                  onDismissDeletedMessage={handleDismissDeletedMessage}
                   onNotify={showToast}
                 />
               ) : null}
@@ -3432,9 +4181,17 @@ export function MainShell({
           }
           onViewProfile={handleOpenUserProfile}
           onMessageUser={(uid) => void handleMessageUserById(uid)}
-          onStartCallNotice={(name) =>
-            showToast(`Voice/video calls with ${name} are planned for a future update.`)
-          }
+          onStartCallNotice={(name) => {
+            if (userMenu.dmChannelId) {
+              handleJoinVoiceChannel(null, userMenu.dmChannelId, name);
+            } else if (userMenu.user) {
+              void openDm(userMenu.user.id)
+                .then((dm) =>
+                  handleJoinVoiceChannel(null, dm.id, formatDmTitle(dm))
+                )
+                .catch((err) => showToast(formatError(err)));
+            }
+          }}
           onEditNote={(u) =>
             setNoteModal({ user: u, draft: notes[u.id] ?? "", busy: false })
           }
@@ -3612,6 +4369,84 @@ export function MainShell({
           onNotify={showToast}
         />
       )}
+
+      {/* Soundboard & Voicemod Drawer */}
+      <SoundboardDrawer
+        open={soundboardOpen}
+        onClose={() => setSoundboardOpen(false)}
+        activeGuildId={voiceDiag?.guild_id ?? selectedGuildId}
+        voiceChannelId={voiceDiag?.channel_id ?? null}
+        voicePrefs={settings.voiceVideo}
+        onUpdateVoicePrefs={(patch) =>
+          setSettings((prev) => ({
+            ...prev,
+            voiceVideo: { ...prev.voiceVideo, ...patch },
+          }))
+        }
+        onOpenVoiceSettings={() => {
+          setSoundboardOpen(false);
+          setSettingsTab("voice");
+        }}
+      />
+
+      {/* Floating Mini Call Pill (when navigating chats during an active call) */}
+      {!showCallStage &&
+        !miniPillDismissed &&
+        voiceDiag &&
+        voiceDiag.state !== "disconnected" && (
+          <div className="mini-call-pill" role="region" aria-label="Active Voice Call">
+            <button
+              type="button"
+              className="mini-call-jump"
+              onClick={() => setShowCallStage(true)}
+              title="Return to Call Stage"
+            >
+              <span className="mini-call-signal">
+                <IconSignal size={13} />
+              </span>
+              <span className="mini-call-name">
+                {voiceDiag.channel_name || "Voice Call"}
+              </span>
+              {(localTiles.length > 0 || voiceDiag.self_stream) && (
+                <span className="voice-mini-live">LIVE</span>
+              )}
+              {voiceDiag.ping_ms != null && (
+                <span className="voice-mono mini-call-ping">
+                  {voiceDiag.ping_ms}ms
+                </span>
+              )}
+            </button>
+            <button
+              type="button"
+              className={`mini-call-btn ${voiceDiag.self_mute ? "is-danger" : ""}`}
+              onClick={handleToggleVoiceMute}
+              title={voiceDiag.self_mute ? "Unmute" : "Mute"}
+            >
+              {voiceDiag.self_mute ? (
+                <IconMicOff size={13} />
+              ) : (
+                <IconMic size={13} />
+              )}
+            </button>
+            <button
+              type="button"
+              className="mini-call-btn is-hangup"
+              onClick={handleDisconnectVoice}
+              title="Disconnect"
+            >
+              <IconPhoneOff size={13} />
+            </button>
+            <button
+              type="button"
+              className="mini-call-btn"
+              onClick={() => setMiniPillDismissed(true)}
+              title="Hide floating pill (use sidebar Voice Bar anytime)"
+              aria-label="Hide floating call pill"
+            >
+              <IconClose size={12} />
+            </button>
+          </div>
+        )}
 
       {/* Performance HUD Pill (toggled via Performance HUD plugin) */}
       {perfHudEnabled && (

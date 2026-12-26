@@ -133,6 +133,39 @@ export interface ChatFilterPrefs {
   mutePatterns: string[];
 }
 
+export interface UserVolumePref {
+  volume: number;
+  muted: boolean;
+}
+
+export interface VoiceVideoPrefs {
+  inputDevice: string;
+  outputDevice: string;
+  inputVolume: number;
+  inputBoostDb: number;
+  outputVolume: number;
+  inputMode: "vad" | "ptt";
+  vadThresholdDb: number;
+  vadAutoSensitivity: boolean;
+  pttKeybind: string;
+  pttReleaseMs: number;
+  noiseSuppression: "off" | "rnnoise";
+  echoCancellation: boolean;
+  autoGainControl: boolean;
+  attenuation: boolean;
+  cameraDevice: string;
+  streamResolution: "720p" | "1080p" | "source";
+  streamFps: 15 | 30 | 60;
+  shareSystemAudio: boolean;
+  hardwareAcceleration: boolean;
+  bitrateKbps: number;
+  soundboardVolume: number;
+  voicemodEnabled: boolean;
+  voicemodPort: number;
+  voicemodClientKey: string;
+  userVolumes: Record<string, UserVolumePref>;
+}
+
 export interface ClientSettings {
   theme: ThemeConfig;
   declutter: DeclutterConfig;
@@ -143,6 +176,7 @@ export interface ClientSettings {
   keybinds: KeybindPrefs;
   advanced: AdvancedPrefs;
   chatFilters: ChatFilterPrefs;
+  voiceVideo: VoiceVideoPrefs;
   plugins: Record<PluginId, boolean>;
 }
 
@@ -306,6 +340,33 @@ export const DEFAULT_SETTINGS: ClientSettings = {
     highlightKeywords: [],
     mutePatterns: [],
   },
+  voiceVideo: {
+    inputDevice: "default",
+    outputDevice: "default",
+    inputVolume: 1.0,
+    inputBoostDb: 0,
+    outputVolume: 1.0,
+    inputMode: "vad",
+    vadThresholdDb: -48,
+    vadAutoSensitivity: true,
+    pttKeybind: "Backquote",
+    pttReleaseMs: 160,
+    noiseSuppression: "rnnoise",
+    echoCancellation: true,
+    autoGainControl: true,
+    attenuation: false,
+    cameraDevice: "default",
+    streamResolution: "1080p",
+    streamFps: 60,
+    shareSystemAudio: true,
+    hardwareAcceleration: true,
+    bitrateKbps: 64,
+    soundboardVolume: 0.85,
+    voicemodEnabled: false,
+    voicemodPort: 59129,
+    voicemodClientKey: "",
+    userVolumes: {},
+  },
   plugins: buildDefaultPluginMap(),
 };
 
@@ -361,6 +422,14 @@ export function mergeClientSettings(raw: unknown): ClientSettings {
       mutePatterns: Array.isArray(obj.chatFilters?.mutePatterns)
         ? obj.chatFilters.mutePatterns
         : [],
+    },
+    voiceVideo: {
+      ...base.voiceVideo,
+      ...(obj.voiceVideo ?? {}),
+      userVolumes: {
+        ...base.voiceVideo.userVolumes,
+        ...(obj.voiceVideo?.userVolumes ?? {}),
+      },
     },
     plugins: { ...base.plugins, ...(obj.plugins ?? {}) },
   };

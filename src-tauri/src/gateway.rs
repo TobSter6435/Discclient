@@ -1,7 +1,7 @@
 use crate::auth::{client_properties_json, normalize_token, USER_AGENT};
 use crate::discord::{
     self, ChannelSummary, DmChannel, GuildFolder, GuildNotificationSettings, GuildSummary, Message,
-    MessageUpdate, Relationship, UserSummary,
+    MessageUpdate, Relationship, UserSummary, VoiceStateInfo,
 };
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
@@ -55,6 +55,8 @@ pub struct ReadySnapshot {
     pub muted_guilds: Vec<String>,
     pub guild_settings: HashMap<String, GuildNotificationSettings>,
     pub notes: HashMap<String, String>,
+    #[serde(default)]
+    pub voice_states: Vec<VoiceStateInfo>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -130,6 +132,22 @@ pub enum GatewayEvent {
         user_id: String,
         note: String,
     },
+    VoiceStateUpdate {
+        voice_state: VoiceStateInfo,
+    },
+    VoiceServerUpdate {
+        token: String,
+        guild_id: Option<String>,
+        channel_id: Option<String>,
+        endpoint: Option<String>,
+    },
+    CallCreate {
+        channel_id: String,
+        ringing: Vec<String>,
+    },
+    CallDelete {
+        channel_id: String,
+    },
     Ping {
         ms: u64,
     },
@@ -140,10 +158,14 @@ pub struct GatewayManager {
     generation: Arc<AtomicU64>,
     task: Mutex<Option<JoinHandle<()>>>,
     snapshot: Arc<Mutex<Option<ReadySnapshot>>>,
+    session_id: Arc<Mutex<Option<String>>>,
     outbound_tx: Mutex<Option<UnboundedSender<String>>>,
 }
 
 impl GatewayManager {
+    pub fn current_session_id(&self) -> Option<String> {
+        self.session_id.lock().ok().and_then(|g| g.clone())
+    }
     /// Seeds a locally cached `ReadySnapshot` so the UI renders servers & DMs in <30 ms
     /// while the live `zlib-stream` Gateway handshake completes in parallel.
     pub fn seed_cached_snapshot(&self, snap: ReadySnapshot) {
@@ -192,6 +214,33 @@ impl GatewayManager {
         }
     }
 
+    /// Sends Gateway op 4 (`VOICE_STATE_UPDATE`) to join, update, or leave a voice channel or DM call.
+    pub fn send_voice_state_update(
+        &self,
+        guild_id: Option<&str>,
+        channel_id: Option<&str>,
+        self_mute: bool,
+        self_deaf: bool,
+        self_video: bool,
+    ) {
+        let payload = serde_json::json!({
+            "op": 4,
+            "d": {
+                "guild_id": guild_id,
+                "channel_id": channel_id,
+                "self_mute": self_mute,
+                "self_deaf": self_deaf,
+                "self_video": self_video,
+            }
+        });
+
+        if let Ok(guard) = self.outbound_tx.lock() {
+            if let Some(tx) = guard.as_ref() {
+                let _ = tx.send(payload.to_string());
+            }
+        }
+    }
+
     pub fn start(&self, app: AppHandle, raw_token: String) -> Option<ReadySnapshot> {
         let token = normalize_token(&raw_token);
         let mut task_guard = self.task.lock().ok()?;
@@ -205,13 +254,14 @@ impl GatewayManager {
         let gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let generation = Arc::clone(&self.generation);
         let snapshot = Arc::clone(&self.snapshot);
+        let session_id_store = Arc::clone(&self.session_id);
         let (tx, rx) = mpsc::unbounded_channel::<String>();
         if let Ok(mut out_guard) = self.outbound_tx.lock() {
             *out_guard = Some(tx);
         }
 
         let handle = tauri::async_runtime::spawn(async move {
-            run_gateway_loop(app, token, gen, generation, snapshot, rx).await;
+            run_gateway_loop(app, token, gen, generation, snapshot, session_id_store, rx).await;
         });
 
         *task_guard = Some(handle);
@@ -797,6 +847,25 @@ fn parse_ready_snapshot(d: &Value) -> (ReadySnapshot, HashMap<String, UserSummar
         }
     }
 
+    let mut voice_states: Vec<VoiceStateInfo> = Vec::new();
+    if let Some(arr) = d.get("guilds").and_then(|v| v.as_array()) {
+        for g in arr {
+            let gid = g.get("id").and_then(|v| v.as_str());
+            if let Some(vs_arr) = g.get("voice_states").and_then(|v| v.as_array()) {
+                for vs in vs_arr {
+                    if let Some(mut info) = discord::parse_voice_state(vs, gid) {
+                        if info.user.is_none() {
+                            info.user = user_lookup.get(&info.user_id).cloned();
+                        }
+                        if info.channel_id.is_some() {
+                            voice_states.push(info);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     (
         ReadySnapshot {
             guilds,
@@ -809,6 +878,7 @@ fn parse_ready_snapshot(d: &Value) -> (ReadySnapshot, HashMap<String, UserSummar
             muted_guilds,
             guild_settings,
             notes,
+            voice_states,
         },
         user_lookup,
     )
@@ -820,6 +890,7 @@ async fn run_gateway_loop(
     gen: u64,
     generation: Arc<AtomicU64>,
     snapshot_store: Arc<Mutex<Option<ReadySnapshot>>>,
+    session_id_store: Arc<Mutex<Option<String>>>,
     mut outbound_rx: UnboundedReceiver<String>,
 ) {
     let mut session_id: Option<String> = None;
@@ -1088,6 +1159,9 @@ async fn run_gateway_loop(
                                         .get("session_id")
                                         .and_then(|v| v.as_str())
                                         .map(str::to_string);
+                                    if let Ok(mut guard) = session_id_store.lock() {
+                                        *guard = session_id.clone();
+                                    }
                                     resume_url = d
                                         .get("resume_gateway_url")
                                         .and_then(|v| v.as_str())
@@ -1198,6 +1272,8 @@ async fn run_gateway_loop(
                                         d.get("channel_id").and_then(|v| v.as_str()),
                                     ) {
                                         let embeds = d.get("embeds").map(discord::parse_embeds);
+                                        let components =
+                                            d.get("components").map(discord::parse_components);
                                         let update = MessageUpdate {
                                             id: id.to_string(),
                                             channel_id: channel_id.to_string(),
@@ -1210,6 +1286,7 @@ async fn run_gateway_loop(
                                                 .and_then(|v| v.as_str())
                                                 .map(str::to_string),
                                             embeds,
+                                            components,
                                         };
                                         emit_event(
                                             &app,
@@ -1464,6 +1541,101 @@ async fn run_gateway_loop(
                                             GatewayEvent::NoteUpdate {
                                                 user_id: uid.to_string(),
                                                 note,
+                                            },
+                                        );
+                                    }
+                                }
+                                "VOICE_STATE_UPDATE" => {
+                                    if let Some(mut vs) = discord::parse_voice_state(d, None) {
+                                        if vs.user.is_none() {
+                                            vs.user = user_cache.get(&vs.user_id).cloned();
+                                        }
+                                        {
+                                            use tauri::Manager;
+                                            let vm = app.state::<crate::voice::VoiceManager>();
+                                            vm.on_voice_state_update(app.clone(), &vs);
+                                        }
+                                        emit_event(
+                                            &app,
+                                            gen,
+                                            &generation,
+                                            GatewayEvent::VoiceStateUpdate { voice_state: vs },
+                                        );
+                                    }
+                                }
+                                "VOICE_SERVER_UPDATE" => {
+                                    if let Some(token) = d.get("token").and_then(|v| v.as_str()) {
+                                        let guild_id = d
+                                            .get("guild_id")
+                                            .and_then(|v| v.as_str())
+                                            .map(str::to_string);
+                                        let channel_id = d
+                                            .get("channel_id")
+                                            .and_then(|v| v.as_str())
+                                            .map(str::to_string);
+                                        let endpoint = d
+                                            .get("endpoint")
+                                            .and_then(|v| v.as_str())
+                                            .filter(|s| !s.is_empty())
+                                            .map(str::to_string);
+                                        {
+                                            use tauri::Manager;
+                                            let vm = app.state::<crate::voice::VoiceManager>();
+                                            vm.on_voice_server_update(
+                                                app.clone(),
+                                                guild_id.clone(),
+                                                channel_id.clone(),
+                                                token.to_string(),
+                                                endpoint.clone(),
+                                            );
+                                        }
+                                        emit_event(
+                                            &app,
+                                            gen,
+                                            &generation,
+                                            GatewayEvent::VoiceServerUpdate {
+                                                token: token.to_string(),
+                                                guild_id,
+                                                channel_id,
+                                                endpoint,
+                                            },
+                                        );
+                                    }
+                                }
+                                "CALL_CREATE" | "CALL_UPDATE" => {
+                                    if let Some(channel_id) =
+                                        d.get("channel_id").and_then(|v| v.as_str())
+                                    {
+                                        let ringing: Vec<String> = d
+                                            .get("ringing")
+                                            .and_then(|v| v.as_array())
+                                            .map(|arr| {
+                                                arr.iter()
+                                                    .filter_map(|v| v.as_str().map(str::to_string))
+                                                    .collect()
+                                            })
+                                            .unwrap_or_default();
+                                        emit_event(
+                                            &app,
+                                            gen,
+                                            &generation,
+                                            GatewayEvent::CallCreate {
+                                                channel_id: channel_id.to_string(),
+                                                ringing,
+                                            },
+                                        );
+                                    }
+                                }
+                                "CALL_DELETE" => {
+                                    if let Some(channel_id) =
+                                        d.get("channel_id").and_then(|v| v.as_str())
+                                    {
+                                        emit_event(
+                                            &app,
+                                            gen,
+                                            &generation,
+                                            GatewayEvent::CallDelete {
+                                                channel_id: channel_id.to_string(),
                                             },
                                         );
                                     }

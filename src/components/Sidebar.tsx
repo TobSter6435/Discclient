@@ -16,28 +16,42 @@ import {
   ReadStateEntry,
   SavedAccountSummary,
   UserSummary,
+  VoiceDiagnostics,
+  VoiceStateInfo,
   displayNameOf,
   formatDmTitle,
   getDmAvatar,
   handleOf,
   isSnowflakeNewer,
   prefetchChannelMessages,
+  setVoiceUserAudio,
 } from "../lib/api";
 import {
   ClientSettings,
+  UserVolumePref,
   isPluginOn,
   resolveEffectiveUser,
 } from "../lib/settings";
 import {
+  IconDeafen,
   IconHash,
+  IconHeadphones,
   IconLock,
   IconMail,
   IconMegaphone,
+  IconMic,
+  IconMicOff,
   IconNitro,
+  IconPhoneOff,
   IconPin,
+  IconScreenShare,
   IconSettings,
+  IconSignal,
+  IconSoundboard,
   IconStar,
   IconUsers,
+  IconVideo,
+  IconVolume,
 } from "./Icons";
 
 interface SidebarProps {
@@ -91,6 +105,18 @@ interface SidebarProps {
   onOpenUserProfile: (user: UserSummary, guildId: string | null) => void;
   onOpenDmContextMenu: (e: ReactMouseEvent, dm: DmChannel) => void;
   onOpenChannelContextMenu?: (e: ReactMouseEvent, channel: ChannelSummary) => void;
+  voiceDiag: VoiceDiagnostics | null;
+  voiceStates: VoiceStateInfo[];
+  speakingUsers: Record<string, boolean>;
+  showingCallStage: boolean;
+  onJoinVoiceChannel: (guildId: string | null, channelId: string, channelName: string) => void;
+  onOpenCallStage: () => void;
+  onToggleVoiceMute: () => void;
+  onToggleVoiceDeafen: () => void;
+  onToggleCamera: () => void;
+  onToggleSoundboard: () => void;
+  onDisconnectVoice: () => void;
+  onUpdateVoiceUserVolume: (userId: string, pref: UserVolumePref) => void;
 }
 
 export const Sidebar = memo(function Sidebar({
@@ -144,6 +170,18 @@ export const Sidebar = memo(function Sidebar({
   onOpenUserProfile,
   onOpenDmContextMenu,
   onOpenChannelContextMenu,
+  voiceDiag,
+  voiceStates,
+  speakingUsers,
+  showingCallStage,
+  onJoinVoiceChannel,
+  onOpenCallStage,
+  onToggleVoiceMute,
+  onToggleVoiceDeafen,
+  onToggleCamera,
+  onToggleSoundboard,
+  onDisconnectVoice,
+  onUpdateVoiceUserVolume,
 }: SidebarProps) {
   const [collapsedCategories, setCollapsedCategories] = useState<
     Record<string, boolean>
@@ -154,11 +192,50 @@ export const Sidebar = memo(function Sidebar({
   const [tokenBusy, setTokenBusy] = useState(false);
   const [tokenError, setTokenError] = useState<string | null>(null);
   const [customStatusDraft, setCustomStatusDraft] = useState(ownCustomStatus);
+  const [voiceUserMenu, setVoiceUserMenu] = useState<{
+    x: number;
+    y: number;
+    userId: string;
+    name: string;
+    user: UserSummary | null;
+    guildId: string;
+  } | null>(null);
+  const voiceUserMenuRef = useRef<HTMLDivElement | null>(null);
   const switcherRef = useRef<HTMLDivElement | null>(null);
+  const sidebarScrollRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!voiceUserMenu) return;
+    const onDown = (e: MouseEvent) => {
+      if (
+        voiceUserMenuRef.current &&
+        !voiceUserMenuRef.current.contains(e.target as Node)
+      ) {
+        setVoiceUserMenu(null);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setVoiceUserMenu(null);
+    };
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [voiceUserMenu]);
 
   useEffect(() => {
     setCustomStatusDraft(ownCustomStatus);
   }, [ownCustomStatus]);
+
+  // Always snap the sidebar back to the top when switching servers/views so small servers
+  // never inherit a deep scroll offset from a large server (WebKitGTK scroll trap).
+  useEffect(() => {
+    if (sidebarScrollRef.current) {
+      sidebarScrollRef.current.scrollTop = 0;
+    }
+  }, [selectedGuild?.id, showingFavorites, channelsLoading]);
 
   const localThemesEnabled = isPluginOn(settings, "local_profile_themes");
   const showHiddenPlugin = isPluginOn(settings, "show_hidden_channels");
@@ -425,7 +502,7 @@ export const Sidebar = memo(function Sidebar({
     const textChannels = guild.channels
       .filter(
         (c) =>
-          (c.kind === 0 || c.kind === 5) &&
+          (c.kind === 0 || c.kind === 2 || c.kind === 5 || c.kind === 13) &&
           ((showHiddenPlugin && showHiddenChannels) || c.can_view !== false)
       )
       .sort((a, b) => a.position - b.position);
@@ -456,80 +533,176 @@ export const Sidebar = memo(function Sidebar({
     );
 
     function renderChannelRow(channel: ChannelSummary) {
-      const active = activeChannelId === channel.id;
+      const isVoice = channel.kind === 2 || channel.kind === 13;
+      const voiceConnectedHere =
+        isVoice &&
+        voiceDiag !== null &&
+        voiceDiag.state !== "disconnected" &&
+        voiceDiag.channel_id === channel.id;
+      const active = isVoice ? voiceConnectedHere : activeChannelId === channel.id;
       const locked = channel.can_view === false;
       const rs = readStates[channel.id];
-      const mentions = locked || guildMuted ? 0 : rs?.mention_count ?? 0;
+      const mentions = locked || guildMuted || isVoice ? 0 : rs?.mention_count ?? 0;
       const unread =
         !locked &&
+        !isVoice &&
         !guildMuted &&
         !active &&
         isSnowflakeNewer(channel.last_message_id, rs?.last_message_id);
+      const voiceUsers = isVoice
+        ? voiceStates.filter((vs) => vs.channel_id === channel.id)
+        : [];
 
       return (
-        <button
-          key={channel.id}
-          type="button"
-          className={[
-            "channel-row",
-            active ? "channel-row-active" : "",
-            locked ? "channel-row-locked" : "",
-            unread ? "channel-row-unread" : "",
-          ]
-            .filter(Boolean)
-            .join(" ")}
-          onClick={(e) => {
-            if (e.shiftKey && !locked && onOpenChannelSplit) {
-              e.preventDefault();
-              onOpenChannelSplit(channel.id);
-              return;
+        <div key={channel.id} className="channel-row-group">
+          <button
+            type="button"
+            className={[
+              "channel-row",
+              active ? "channel-row-active" : "",
+              voiceConnectedHere ? "channel-row-voice-active" : "",
+              locked ? "channel-row-locked" : "",
+              unread ? "channel-row-unread" : "",
+            ]
+              .filter(Boolean)
+              .join(" ")}
+            onClick={(e) => {
+              if (isVoice) {
+                if (locked) return;
+                if (voiceConnectedHere) {
+                  onOpenCallStage();
+                } else {
+                  onJoinVoiceChannel(guild.id, channel.id, channel.name);
+                }
+                return;
+              }
+              if (e.shiftKey && !locked && onOpenChannelSplit) {
+                e.preventDefault();
+                onOpenChannelSplit(channel.id);
+                return;
+              }
+              onSelectChannel(channel.id, e.ctrlKey || e.metaKey);
+            }}
+            onMouseEnter={() => {
+              if (!locked && !isVoice) schedulePrefetch(channel.id);
+            }}
+            onMouseLeave={cancelPrefetch}
+            onAuxClick={(e) => {
+              if (!isVoice && e.button === 1) {
+                e.preventDefault();
+                onSelectChannel(channel.id, true);
+              }
+            }}
+            onContextMenu={(e) => {
+              if (onOpenChannelContextMenu) {
+                e.preventDefault();
+                onOpenChannelContextMenu(e, channel);
+              }
+            }}
+            title={
+              locked
+                ? `${channel.name} (Hidden channel — no permission)`
+                : isVoice
+                  ? voiceConnectedHere
+                    ? `Connected to ${channel.name} — click to open Call Stage`
+                    : `Join voice channel ${channel.name}`
+                  : `${channel.name} (Middle-click or Ctrl+Click for new tab)`
             }
-            onSelectChannel(channel.id, e.ctrlKey || e.metaKey);
-          }}
-          onMouseEnter={() => {
-            if (!locked) schedulePrefetch(channel.id);
-          }}
-          onMouseLeave={cancelPrefetch}
-          onAuxClick={(e) => {
-            if (e.button === 1) {
-              e.preventDefault();
-              onSelectChannel(channel.id, true);
-            }
-          }}
-          onContextMenu={(e) => {
-            if (onOpenChannelContextMenu) {
-              e.preventDefault();
-              onOpenChannelContextMenu(e, channel);
-            }
-          }}
-          title={
-            locked
-              ? `${channel.name} (Hidden channel — no permission to read messages)`
-              : `${channel.name} (Middle-click or Ctrl+Click for new tab)`
-          }
-        >
-          {unread && <span className="channel-unread-dot" aria-hidden="true" />}
-          <span className="channel-hash" aria-hidden="true">
-            {locked ? (
-              <IconLock size={14} />
-            ) : channel.kind === 5 ? (
-              <IconMegaphone size={14} />
-            ) : (
-              <IconHash size={14} />
-            )}
-          </span>
-          <span className="channel-name">{channel.name}</span>
-          {mentions > 0 && (
-            <span className="count-pill count-pill-mention">
-              {mentions > 99 ? "99+" : mentions}
+          >
+            {unread && <span className="channel-unread-dot" aria-hidden="true" />}
+            <span className="channel-hash" aria-hidden="true">
+              {locked ? (
+                <IconLock size={14} />
+              ) : channel.kind === 13 ? (
+                <IconSignal size={14} />
+              ) : channel.kind === 2 ? (
+                <IconVolume size={14} />
+              ) : channel.kind === 5 ? (
+                <IconMegaphone size={14} />
+              ) : (
+                <IconHash size={14} />
+              )}
             </span>
+            <span className="channel-name">{channel.name}</span>
+            {isVoice && voiceUsers.length > 0 && (
+              <span className="voice-channel-count">{voiceUsers.length}</span>
+            )}
+            {mentions > 0 && (
+              <span className="count-pill count-pill-mention">
+                {mentions > 99 ? "99+" : mentions}
+              </span>
+            )}
+          </button>
+
+          {isVoice && voiceUsers.length > 0 && (
+            <div className="voice-channel-users">
+              {voiceUsers.map((vs) => {
+                const speaking = Boolean(speakingUsers[vs.user_id]);
+                const uname = vs.user
+                  ? displayNameOf(vs.user)
+                  : vs.user_id === currentUser.id
+                    ? displayNameOf(currentUser)
+                    : `User ${vs.user_id.slice(-4)}`;
+                const avatar =
+                  vs.user?.avatar_url ??
+                  (vs.user_id === currentUser.id ? currentUser.avatar_url : null);
+                return (
+                  <div
+                    key={vs.user_id}
+                    className={`voice-channel-user-row ${speaking ? "is-speaking" : ""}`}
+                    onClick={() => {
+                      if (vs.user) onOpenUserProfile(vs.user, guild.id);
+                    }}
+                    onContextMenu={(e) => {
+                      if (vs.user_id === currentUser.id) return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setVoiceUserMenu({
+                        x: Math.min(e.clientX, window.innerWidth - 240),
+                        y: Math.min(e.clientY, window.innerHeight - 190),
+                        userId: vs.user_id,
+                        name: uname,
+                        user: vs.user,
+                        guildId: guild.id,
+                      });
+                    }}
+                    title={
+                      vs.user_id === currentUser.id
+                        ? uname
+                        : `${uname} (Right-click for 0%–400% clean volume boost & mute)`
+                    }
+                  >
+                    <span className={`voice-mini-avatar-wrap ${speaking ? "is-speaking" : ""}`}>
+                      {avatar ? (
+                        <img src={avatar} alt="" className="voice-mini-avatar" />
+                      ) : (
+                        <span className="voice-mini-avatar-fallback">
+                          {uname.slice(0, 1).toUpperCase()}
+                        </span>
+                      )}
+                    </span>
+                    <span className="voice-mini-name">{uname}</span>
+                    <span className="voice-mini-flags">
+                      {vs.self_stream && <span className="voice-mini-live">LIVE</span>}
+                      {vs.self_video && <IconVideo size={11} />}
+                      {(vs.self_mute || vs.mute) && <IconMicOff size={11} />}
+                      {(vs.self_deaf || vs.deaf) && <IconDeafen size={11} />}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
           )}
-        </button>
+        </div>
       );
     }
 
     return (
-      <div className="sidebar-scroll">
+      <div
+        key={`guild-${guild.id}`}
+        ref={sidebarScrollRef}
+        className="sidebar-scroll"
+      >
         {uncategorized.length > 0 && (
           <div className="channel-group">
             {uncategorized.map(renderChannelRow)}
@@ -569,7 +742,7 @@ export const Sidebar = memo(function Sidebar({
       favoriteDirects.length === 0;
 
     return (
-      <div className="sidebar-scroll">
+      <div key="favorites" ref={sidebarScrollRef} className="sidebar-scroll">
         {empty ? (
           <div className="sidebar-empty fav-empty">
             <span className="fav-empty-star" aria-hidden="true">
@@ -661,7 +834,7 @@ export const Sidebar = memo(function Sidebar({
     const dmsList = favoritesPlugin ? unpinnedDms : regularDms;
 
     return (
-      <div className="sidebar-scroll">
+      <div key="home" ref={sidebarScrollRef} className="sidebar-scroll">
         {settings.layout.sidebarSectionOrder.map((sec) => {
           if (sec === "friends") {
             return (
@@ -874,6 +1047,111 @@ export const Sidebar = memo(function Sidebar({
         : selectedGuild
         ? renderServerChannels(selectedGuild)
         : renderHomeSidebar()}
+
+      {voiceDiag && voiceDiag.state !== "disconnected" && (
+        <div className="voice-connection-bar" role="region" aria-label="Voice Connection">
+          <div className="voice-conn-top">
+            <button
+              type="button"
+              className="voice-conn-info"
+              onClick={onOpenCallStage}
+              title={`Voice ${voiceDiag.state} · Ping: ${voiceDiag.ping_ms ?? "—"} ms · Loss: ${voiceDiag.packet_loss_pct.toFixed(1)}% · ${voiceDiag.codec} (${voiceDiag.bitrate_kbps} kbps) · ${voiceDiag.encryption_mode ?? "AEAD"}`}
+            >
+              <span
+                className={`voice-conn-status-row is-${
+                  voiceDiag.state === "connected"
+                    ? voiceDiag.ping_ms != null && voiceDiag.ping_ms > 150
+                      ? "warn"
+                      : "good"
+                    : voiceDiag.state === "error"
+                      ? "error"
+                      : "connecting"
+                }`}
+              >
+                <IconSignal size={13} />
+                <strong>
+                  {voiceDiag.state === "connected"
+                    ? "Voice Connected"
+                    : voiceDiag.state === "reconnecting"
+                      ? "Reconnecting…"
+                      : voiceDiag.state === "error"
+                        ? "Voice Error"
+                        : "Connecting…"}
+                </strong>
+                {voiceDiag.ping_ms != null && (
+                  <span className="voice-conn-ping">{voiceDiag.ping_ms} ms</span>
+                )}
+              </span>
+              <span className="voice-conn-channel">
+                {voiceDiag.channel_name || "Voice Channel"}
+              </span>
+            </button>
+            <button
+              type="button"
+              className={`voice-conn-stage-pill ${showingCallStage ? "is-active" : ""}`}
+              onClick={onOpenCallStage}
+              title={showingCallStage ? "Return to chat" : "View Call Stage"}
+            >
+              {showingCallStage ? "Chat" : "View Call"}
+            </button>
+            <button
+              type="button"
+              className="voice-conn-hangup"
+              onClick={onDisconnectVoice}
+              title="Disconnect from voice"
+              aria-label="Disconnect from voice"
+            >
+              <IconPhoneOff size={15} />
+            </button>
+          </div>
+          <div className="voice-conn-actions">
+            <button
+              type="button"
+              className={`voice-bar-btn ${voiceDiag.self_mute ? "is-danger" : ""}`}
+              onClick={onToggleVoiceMute}
+              title={voiceDiag.self_mute ? "Unmute" : "Mute"}
+            >
+              {voiceDiag.self_mute ? <IconMicOff size={14} /> : <IconMic size={14} />}
+            </button>
+            <button
+              type="button"
+              className={`voice-bar-btn ${voiceDiag.self_deaf ? "is-danger" : ""}`}
+              onClick={onToggleVoiceDeafen}
+              title={voiceDiag.self_deaf ? "Undeafen" : "Deafen"}
+            >
+              {voiceDiag.self_deaf ? (
+                <IconDeafen size={14} />
+              ) : (
+                <IconHeadphones size={14} />
+              )}
+            </button>
+            <button
+              type="button"
+              className={`voice-bar-btn ${voiceDiag.self_video ? "is-active" : ""}`}
+              onClick={onToggleCamera}
+              title={voiceDiag.self_video ? "Turn Off Camera" : "Turn On Camera"}
+            >
+              <IconVideo size={14} />
+            </button>
+            <button
+              type="button"
+              className={`voice-bar-btn ${voiceDiag.self_stream ? "is-active" : ""}`}
+              onClick={onOpenCallStage}
+              title="Screenshare & Popouts"
+            >
+              <IconScreenShare size={14} />
+            </button>
+            <button
+              type="button"
+              className="voice-bar-btn"
+              onClick={onToggleSoundboard}
+              title="Soundboard & Voicemod"
+            >
+              <IconSoundboard size={14} />
+            </button>
+          </div>
+        </div>
+      )}
 
       {settings.declutter.showUserPanel && (
       <footer className="user-bar" data-edit-zone="user-panel" ref={switcherRef}>
@@ -1139,6 +1417,111 @@ export const Sidebar = memo(function Sidebar({
         </button>
       </footer>
       )}
+
+      {/* Right-click Voice Participant Volume Boost (0%–400%) & Local Mute Popover */}
+      {voiceUserMenu && (() => {
+        const pref = settings.voiceVideo.userVolumes[voiceUserMenu.userId] ?? {
+          volume: 1.0,
+          muted: false,
+        };
+        return (
+          <div
+            ref={voiceUserMenuRef}
+            className="voice-sidebar-vol-menu"
+            style={{ left: voiceUserMenu.x, top: voiceUserMenu.y }}
+            role="dialog"
+            aria-label={`Audio controls for ${voiceUserMenu.name}`}
+          >
+            <div className="voice-sidebar-vol-head">
+              <strong>{voiceUserMenu.name}</strong>
+              {pref.volume > 1.01 && (
+                <span className="voice-boost-pill">BOOST</span>
+              )}
+            </div>
+            <div className="voice-slider-row">
+              <span>User Volume</span>
+              <span className="voice-mono">
+                {Math.round(pref.volume * 100)}%
+              </span>
+            </div>
+            <input
+              type="range"
+              min={0}
+              max={400}
+              step={5}
+              value={Math.round(pref.volume * 100)}
+              onChange={(e) => {
+                const next: UserVolumePref = {
+                  volume: Number(e.target.value) / 100,
+                  muted: pref.muted,
+                };
+                onUpdateVoiceUserVolume(voiceUserMenu.userId, next);
+                setVoiceUserAudio(
+                  voiceUserMenu.userId,
+                  next.volume,
+                  next.muted
+                ).catch(() => {});
+              }}
+            />
+            <div className="call-vol-footer-row">
+              <label className="call-local-mute-row">
+                <input
+                  type="checkbox"
+                  checked={pref.muted}
+                  onChange={(e) => {
+                    const next: UserVolumePref = {
+                      volume: pref.volume,
+                      muted: e.target.checked,
+                    };
+                    onUpdateVoiceUserVolume(voiceUserMenu.userId, next);
+                    setVoiceUserAudio(
+                      voiceUserMenu.userId,
+                      next.volume,
+                      next.muted
+                    ).catch(() => {});
+                  }}
+                />
+                <span>Local Mute</span>
+              </label>
+              {Math.round(pref.volume * 100) !== 100 && (
+                <button
+                  type="button"
+                  className="call-vol-reset-btn"
+                  onClick={() => {
+                    const next: UserVolumePref = {
+                      volume: 1.0,
+                      muted: pref.muted,
+                    };
+                    onUpdateVoiceUserVolume(voiceUserMenu.userId, next);
+                    setVoiceUserAudio(
+                      voiceUserMenu.userId,
+                      1.0,
+                      next.muted
+                    ).catch(() => {});
+                  }}
+                >
+                  100%
+                </button>
+              )}
+            </div>
+            {voiceUserMenu.user && (
+              <button
+                type="button"
+                className="ctx-item"
+                style={{ marginTop: 4 }}
+                onClick={() => {
+                  const u = voiceUserMenu.user!;
+                  const gid = voiceUserMenu.guildId;
+                  setVoiceUserMenu(null);
+                  onOpenUserProfile(u, gid);
+                }}
+              >
+                View Profile
+              </button>
+            )}
+          </div>
+        );
+      })()}
     </aside>
   );
 });

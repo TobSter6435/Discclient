@@ -39,6 +39,7 @@ import {
   buildDefaultPluginMap,
   buildVanillaPluginMap,
 } from "../plugins/registry";
+import { VoiceSettings } from "./VoiceSettings";
 import {
   IconBell,
   IconCpu,
@@ -1361,33 +1362,17 @@ export function SettingsModal({
                 </div>
               )}
 
-              {/* 11. VOICE & VIDEO (HONEST PLACEHOLDER) */}
+              {/* 11. VOICE & VIDEO */}
               {tab === "voice" && (
-                <div className="settings-section-stack">
-                  <div className="settings-header-row">
-                    <div>
-                      <h2 className="settings-page-title">Voice &amp; Video</h2>
-                      <p className="settings-page-desc">
-                        Audio devices, voice channels, and screen sharing.
-                      </p>
-                    </div>
-                  </div>
-
-                  <section className="settings-card voice-placeholder-card">
-                    <div className="voice-placeholder-icon">
-                      <IconHeadphones size={28} />
-                    </div>
-                    <h3 className="voice-placeholder-title">
-                      Voice &amp; Video Chat is not implemented yet
-                    </h3>
-                    <p className="voice-placeholder-desc">
-                      Discclient currently focuses on ultra-fast text messaging,
-                      media viewing, and full UI customization. Native WebRTC
-                      voice channels, microphone selection, and screen sharing
-                      are planned for a future update.
-                    </p>
-                  </section>
-                </div>
+                <VoiceSettings
+                  prefs={settings.voiceVideo}
+                  onUpdate={(patch) =>
+                    onChangeSettings({
+                      ...settings,
+                      voiceVideo: { ...settings.voiceVideo, ...patch },
+                    })
+                  }
+                />
               )}
 
               {/* 12. ACCESSIBILITY */}

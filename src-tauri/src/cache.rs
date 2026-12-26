@@ -1165,6 +1165,7 @@ mod tests {
             id: id.to_string(),
             channel_id: channel_id.to_string(),
             guild_id: Some("9000".to_string()),
+            application_id: None,
             author: UserSummary {
                 id: "100".to_string(),
                 username: author.to_string(),
@@ -1183,6 +1184,7 @@ mod tests {
             embeds: Vec::new(),
             reactions: Vec::new(),
             stickers: Vec::new(),
+            components: Vec::new(),
             referenced_message: None,
         }
     }

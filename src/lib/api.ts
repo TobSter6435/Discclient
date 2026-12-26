@@ -275,10 +275,40 @@ export interface ReferencedMessage {
   content: string;
 }
 
+export interface ComponentEmoji {
+  id: string | null;
+  name: string | null;
+  animated: boolean;
+}
+
+export interface SelectOption {
+  label: string;
+  value: string;
+  description: string | null;
+  default: boolean;
+}
+
+export interface MessageComponent {
+  kind: number;
+  custom_id: string | null;
+  style: number | null;
+  label: string | null;
+  url: string | null;
+  placeholder: string | null;
+  disabled: boolean;
+  emoji: ComponentEmoji | null;
+  options: SelectOption[];
+}
+
+export interface MessageActionRow {
+  components: MessageComponent[];
+}
+
 export interface Message {
   id: string;
   channel_id: string;
   guild_id: string | null;
+  application_id?: string | null;
   author: UserSummary;
   content: string;
   timestamp: string;
@@ -291,6 +321,7 @@ export interface Message {
   embeds?: MessageEmbed[];
   reactions?: MessageReaction[];
   stickers?: MessageSticker[];
+  components?: MessageActionRow[];
   referenced_message: ReferencedMessage | null;
   /** Local-only flag for optimistic messages before Discord confirms delivery. */
   pending?: boolean;
@@ -375,6 +406,7 @@ export interface MessageUpdate {
   content: string | null;
   edited_timestamp: string | null;
   embeds?: MessageEmbed[] | null;
+  components?: MessageActionRow[] | null;
 }
 
 export interface UploadFile {
@@ -396,18 +428,28 @@ export interface GifResult {
   format?: number | null;
 }
 
+export interface ApplicationCommandChoice {
+  name: string;
+  value: string;
+}
+
 export interface ApplicationCommandOption {
   name: string;
   description: string;
   kind: number;
   required: boolean;
+  choices: ApplicationCommandChoice[];
 }
 
 export interface ApplicationCommand {
   id: string;
   application_id: string;
   application_name: string;
+  application_icon_url?: string | null;
   name: string;
+  display_name: string;
+  subcommand_group?: string | null;
+  subcommand?: string | null;
   description: string;
   version: string;
   options: ApplicationCommandOption[];
@@ -417,6 +459,174 @@ export interface SlashCommandOptionInput {
   name: string;
   kind: number;
   value: string;
+}
+
+export interface VoiceStateInfo {
+  guild_id: string | null;
+  channel_id: string | null;
+  user_id: string;
+  session_id: string;
+  deaf: boolean;
+  mute: boolean;
+  self_deaf: boolean;
+  self_mute: boolean;
+  self_stream: boolean;
+  self_video: boolean;
+  suppress: boolean;
+  user: UserSummary | null;
+}
+
+export interface GuildSoundboardSound {
+  sound_id: string;
+  name: string;
+  volume: number;
+  emoji_id: string | null;
+  emoji_name: string | null;
+  guild_id: string | null;
+  available: boolean;
+  url: string;
+}
+
+export interface AudioDeviceInfo {
+  name: string;
+  is_default: boolean;
+}
+
+export interface AudioDeviceList {
+  backend: string;
+  sample_rate: number;
+  inputs: AudioDeviceInfo[];
+  outputs: AudioDeviceInfo[];
+}
+
+export interface VoiceConfigPayload {
+  input_device: string | null;
+  output_device: string | null;
+  input_volume: number;
+  input_boost_db: number;
+  output_volume: number;
+  input_mode: "vad" | "ptt";
+  vad_threshold_db: number;
+  vad_auto_sensitivity: boolean;
+  ptt_release_ms: number;
+  noise_suppression: "off" | "rnnoise";
+  echo_cancellation: boolean;
+  auto_gain_control: boolean;
+  attenuation: boolean;
+  soundboard_volume: number;
+  bitrate_kbps: number;
+}
+
+export interface VoiceDiagnostics {
+  state: "disconnected" | "connecting" | "connected" | "reconnecting" | "error" | string;
+  guild_id: string | null;
+  channel_id: string | null;
+  channel_name: string | null;
+  self_mute: boolean;
+  self_deaf: boolean;
+  self_video: boolean;
+  self_stream: boolean;
+  backend: string;
+  sample_rate: number;
+  input_device: string;
+  output_device: string;
+  region: string | null;
+  ping_ms: number | null;
+  packet_loss_pct: number;
+  codec: string;
+  bitrate_kbps: number;
+  encryption_mode: string | null;
+  noise_suppression: string;
+  error: string | null;
+}
+
+export interface VoiceSpeakingEvent {
+  user_id: string;
+  ssrc: number;
+  speaking: boolean;
+}
+
+export interface MicLevelEvent {
+  db: number;
+  rms: number;
+  active: boolean;
+}
+
+export interface SoundboardClip {
+  id: string;
+  name: string;
+  icon: string;
+  category: string;
+  file_name: string;
+  duration_ms: number;
+  volume: number;
+  hotkey: string | null;
+}
+
+export interface CommunitySound {
+  id: string;
+  title: string;
+  category: string;
+  author: string;
+  thumbnail_url: string | null;
+  audio_url: string;
+  source: string;
+}
+
+export interface StreamDescriptor {
+  stream_id: string;
+  owner_user_id: string;
+  owner_name: string;
+  title: string;
+  kind: "camera" | "screen";
+  resolution: string;
+  fps: number;
+  bitrate_kbps: number;
+  codec: string;
+  has_audio: boolean;
+  popped_out: boolean;
+}
+
+export interface StreamFrameSync {
+  stream_id: string;
+  data_url: string;
+  width: number;
+  height: number;
+  fps: number;
+  bitrate_kbps: number;
+  codec: string;
+}
+
+export interface CaptureSourceInfo {
+  id: string;
+  name: string;
+  kind: "screen" | "window";
+  backend: string;
+}
+
+export interface VoicemodVoice {
+  id: string;
+  friendly_name: string;
+  favorited: boolean;
+  is_custom: boolean;
+}
+
+export interface VoicemodSound {
+  id: string;
+  name: string;
+  soundboard_name: string;
+}
+
+export interface VoicemodState {
+  state: "disconnected" | "connecting" | "connected" | "unavailable" | string;
+  port: number;
+  active_voice_id: string | null;
+  voice_changer_enabled: boolean;
+  hear_myself_enabled: boolean;
+  background_effects_enabled: boolean;
+  voices: VoicemodVoice[];
+  sounds: VoicemodSound[];
+  error: string | null;
 }
 
 export interface ReadySnapshot {
@@ -430,6 +640,7 @@ export interface ReadySnapshot {
   muted_guilds: string[];
   guild_settings?: Record<string, GuildNotificationSettings>;
   notes?: Record<string, string>;
+  voice_states?: VoiceStateInfo[];
 }
 
 export type GatewayEvent =
@@ -496,6 +707,26 @@ export type GatewayEvent =
       type: "note_update";
       user_id: string;
       note: string;
+    }
+  | {
+      type: "voice_state_update";
+      voice_state: VoiceStateInfo;
+    }
+  | {
+      type: "voice_server_update";
+      token: string;
+      guild_id: string | null;
+      channel_id: string | null;
+      endpoint: string | null;
+    }
+  | {
+      type: "call_create";
+      channel_id: string;
+      ringing: string[];
+    }
+  | {
+      type: "call_delete";
+      channel_id: string;
     }
   | {
       type: "ping";
@@ -830,9 +1061,33 @@ export function invokeSlashCommand(params: {
   applicationId: string;
   version: string;
   name: string;
+  subcommandGroup?: string | null;
+  subcommand?: string | null;
   options: SlashCommandOptionInput[];
 }): Promise<void> {
   return invoke<void>("invoke_slash_command", params);
+}
+
+export function clickMessageComponent(params: {
+  channelId: string;
+  guildId: string | null;
+  messageId: string;
+  applicationId: string;
+  messageFlags?: number;
+  componentType: number;
+  customId: string;
+  values?: string[] | null;
+}): Promise<void> {
+  return invoke<void>("click_message_component", {
+    channelId: params.channelId,
+    guildId: params.guildId,
+    messageId: params.messageId,
+    applicationId: params.applicationId,
+    messageFlags: params.messageFlags ?? 0,
+    componentType: params.componentType,
+    customId: params.customId,
+    values: params.values ?? null,
+  });
 }
 
 export function downloadMediaFile(params: {
@@ -1163,4 +1418,302 @@ export function sendVoiceMessage(params: {
     waveform: params.waveform,
     replyToMessageId: params.replyToMessageId ?? null,
   });
+}
+
+// --- v0.4: Native Voice Engine, Soundboard, Multi-Popout Media Streams & Voicemod ---
+
+export function listAudioDevices(): Promise<AudioDeviceList> {
+  return invoke<AudioDeviceList>("list_audio_devices");
+}
+
+export function getVoiceDiagnostics(): Promise<VoiceDiagnostics> {
+  return invoke<VoiceDiagnostics>("get_voice_diagnostics");
+}
+
+export function updateVoiceConfig(config: VoiceConfigPayload): Promise<void> {
+  return invoke<void>("update_voice_config", { config });
+}
+
+export function joinVoiceChannel(params: {
+  guildId: string | null;
+  channelId: string;
+  channelName: string;
+  selfMute: boolean;
+  selfDeaf: boolean;
+}): Promise<VoiceDiagnostics> {
+  return invoke<VoiceDiagnostics>("join_voice_channel", {
+    guildId: params.guildId,
+    channelId: params.channelId,
+    channelName: params.channelName,
+    selfMute: params.selfMute,
+    selfDeaf: params.selfDeaf,
+  });
+}
+
+export function leaveVoiceChannel(): Promise<VoiceDiagnostics> {
+  return invoke<VoiceDiagnostics>("leave_voice_channel");
+}
+
+export function setVoiceSelfFlags(params: {
+  selfMute?: boolean;
+  selfDeaf?: boolean;
+  selfVideo?: boolean;
+  selfStream?: boolean;
+}): Promise<VoiceDiagnostics> {
+  return invoke<VoiceDiagnostics>("set_voice_self_flags", {
+    selfMute: params.selfMute ?? null,
+    selfDeaf: params.selfDeaf ?? null,
+    selfVideo: params.selfVideo ?? null,
+    selfStream: params.selfStream ?? null,
+  });
+}
+
+export function setVoiceUserAudio(
+  userId: string,
+  volume: number,
+  muted: boolean
+): Promise<void> {
+  return invoke<void>("set_voice_user_audio", { userId, volume, muted });
+}
+
+export function setVoicePttActive(active: boolean): Promise<void> {
+  return invoke<void>("set_voice_ptt_active", { active });
+}
+
+export function startMicTest(): Promise<void> {
+  return invoke<void>("start_mic_test");
+}
+
+export function stopMicTest(): Promise<void> {
+  return invoke<void>("stop_mic_test");
+}
+
+export function ringDmCall(
+  channelId: string,
+  recipients?: string[] | null
+): Promise<void> {
+  return invoke<void>("ring_dm_call", {
+    channelId,
+    recipients: recipients ?? null,
+  });
+}
+
+export function stopRingingDmCall(channelId: string): Promise<void> {
+  return invoke<void>("stop_ringing_dm_call", { channelId });
+}
+
+export function listSoundboardClips(): Promise<SoundboardClip[]> {
+  return invoke<SoundboardClip[]>("list_soundboard_clips");
+}
+
+export function importSoundboardClip(params: {
+  name: string;
+  category: string;
+  icon: string;
+  fileName: string;
+  bytesB64: string;
+  hotkey?: string | null;
+}): Promise<SoundboardClip> {
+  return invoke<SoundboardClip>("import_soundboard_clip", {
+    name: params.name,
+    category: params.category,
+    icon: params.icon,
+    fileName: params.fileName,
+    bytesB64: params.bytesB64,
+    hotkey: params.hotkey ?? null,
+  });
+}
+
+export function deleteSoundboardClip(clipId: string): Promise<SoundboardClip[]> {
+  return invoke<SoundboardClip[]>("delete_soundboard_clip", { clipId });
+}
+
+export function playSoundboardClip(
+  clipId: string,
+  localOnly = false
+): Promise<void> {
+  return invoke<void>("play_soundboard_clip", { clipId, localOnly });
+}
+
+export function stopAllSoundboardClips(): Promise<void> {
+  return invoke<void>("stop_all_soundboard_clips");
+}
+
+export function searchCommunitySounds(params: {
+  query: string;
+  category?: string | null;
+  page?: number;
+}): Promise<CommunitySound[]> {
+  return invoke<CommunitySound[]>("search_community_sounds", {
+    query: params.query,
+    category: params.category ?? null,
+    page: params.page ?? 1,
+  });
+}
+
+export function playCommunitySound(params: {
+  sound: CommunitySound;
+  saveToLocal?: boolean;
+  localOnly?: boolean;
+}): Promise<SoundboardClip | null> {
+  return invoke<SoundboardClip | null>("play_community_sound", {
+    sound: params.sound,
+    saveToLocal: params.saveToLocal ?? false,
+    localOnly: params.localOnly ?? false,
+  });
+}
+
+export function getGuildSoundboardSounds(
+  guildId?: string | null
+): Promise<GuildSoundboardSound[]> {
+  return invoke<GuildSoundboardSound[]>("get_guild_soundboard_sounds", {
+    guildId: guildId ?? null,
+  });
+}
+
+export function triggerGuildSoundboardSound(params: {
+  channelId: string;
+  soundId: string;
+  sourceGuildId?: string | null;
+}): Promise<void> {
+  return invoke<void>("trigger_guild_soundboard_sound", {
+    channelId: params.channelId,
+    soundId: params.soundId,
+    sourceGuildId: params.sourceGuildId ?? null,
+  });
+}
+
+export function registerMediaStream(
+  descriptor: StreamDescriptor
+): Promise<StreamDescriptor> {
+  return invoke<StreamDescriptor>("register_media_stream", { descriptor });
+}
+
+export function removeMediaStream(streamId: string): Promise<void> {
+  return invoke<void>("remove_media_stream", { streamId });
+}
+
+export function listMediaStreams(): Promise<StreamDescriptor[]> {
+  return invoke<StreamDescriptor[]>("list_media_streams");
+}
+
+export function openStreamPopout(params: {
+  streamId: string;
+  title: string;
+  ownerName: string;
+}): Promise<string> {
+  return invoke<string>("open_stream_popout", params);
+}
+
+export function closeStreamPopout(streamId: string): Promise<void> {
+  return invoke<void>("close_stream_popout", { streamId });
+}
+
+export function setPopoutAlwaysOnTop(
+  streamId: string,
+  alwaysOnTop: boolean
+): Promise<void> {
+  return invoke<void>("set_popout_always_on_top", { streamId, alwaysOnTop });
+}
+
+export function relayStreamFrame(frame: StreamFrameSync): Promise<void> {
+  return invoke<void>("relay_stream_frame", { frame });
+}
+
+export function listCaptureSources(): Promise<CaptureSourceInfo[]> {
+  return invoke<CaptureSourceInfo[]>("list_capture_sources");
+}
+
+export function startNativeScreenCapture(params: {
+  streamId: string;
+  ownerUserId: string;
+  ownerName: string;
+  sourceId: string;
+  resolution: string;
+  fps: number;
+}): Promise<StreamDescriptor> {
+  return invoke<StreamDescriptor>("start_native_screen_capture", params);
+}
+
+export function stopNativeScreenCapture(streamId: string): Promise<void> {
+  return invoke<void>("stop_native_screen_capture", { streamId });
+}
+
+export function connectVoicemod(
+  port: number,
+  clientKey: string
+): Promise<VoicemodState> {
+  return invoke<VoicemodState>("connect_voicemod", { port, clientKey });
+}
+
+export function disconnectVoicemod(): Promise<VoicemodState> {
+  return invoke<VoicemodState>("disconnect_voicemod");
+}
+
+export function getVoicemodState(): Promise<VoicemodState> {
+  return invoke<VoicemodState>("get_voicemod_state");
+}
+
+export function voicemodSelectVoice(voiceId: string): Promise<void> {
+  return invoke<void>("voicemod_select_voice", { voiceId });
+}
+
+export function voicemodPlaySound(soundId: string): Promise<void> {
+  return invoke<void>("voicemod_play_sound", { soundId });
+}
+
+export function voicemodStopAllSounds(): Promise<void> {
+  return invoke<void>("voicemod_stop_all_sounds");
+}
+
+export function voicemodToggleFeature(
+  feature: "hear_myself" | "voice_changer" | "background_effects"
+): Promise<void> {
+  return invoke<void>("voicemod_toggle_feature", { feature });
+}
+
+export function voicemodRefreshCatalog(): Promise<void> {
+  return invoke<void>("voicemod_refresh_catalog");
+}
+
+export function onVoiceStatus(
+  handler: (diag: VoiceDiagnostics) => void
+): Promise<UnlistenFn> {
+  return listen<VoiceDiagnostics>("voice-status", (e) => handler(e.payload));
+}
+
+export function onVoiceSpeaking(
+  handler: (ev: VoiceSpeakingEvent) => void
+): Promise<UnlistenFn> {
+  return listen<VoiceSpeakingEvent>("voice-speaking", (e) =>
+    handler(e.payload)
+  );
+}
+
+export function onMicLevel(
+  handler: (ev: MicLevelEvent) => void
+): Promise<UnlistenFn> {
+  return listen<MicLevelEvent>("mic-level", (e) => handler(e.payload));
+}
+
+export function onStreamPopoutClosed(
+  handler: (ev: { stream_id: string }) => void
+): Promise<UnlistenFn> {
+  return listen<{ stream_id: string }>("stream-popout-closed", (e) =>
+    handler(e.payload)
+  );
+}
+
+export function onStreamFrameSync(
+  handler: (frame: StreamFrameSync) => void
+): Promise<UnlistenFn> {
+  return listen<StreamFrameSync>("stream-frame-sync", (e) =>
+    handler(e.payload)
+  );
+}
+
+export function onVoicemodStatus(
+  handler: (st: VoicemodState) => void
+): Promise<UnlistenFn> {
+  return listen<VoicemodState>("voicemod-status", (e) => handler(e.payload));
 }

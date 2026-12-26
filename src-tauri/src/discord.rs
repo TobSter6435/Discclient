@@ -121,6 +121,42 @@ pub struct GuildSticker {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VoiceStateInfo {
+    pub guild_id: Option<String>,
+    pub channel_id: Option<String>,
+    pub user_id: String,
+    pub session_id: String,
+    #[serde(default)]
+    pub deaf: bool,
+    #[serde(default)]
+    pub mute: bool,
+    #[serde(default)]
+    pub self_deaf: bool,
+    #[serde(default)]
+    pub self_mute: bool,
+    #[serde(default)]
+    pub self_stream: bool,
+    #[serde(default)]
+    pub self_video: bool,
+    #[serde(default)]
+    pub suppress: bool,
+    #[serde(default)]
+    pub user: Option<UserSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GuildSoundboardSound {
+    pub sound_id: String,
+    pub name: String,
+    pub volume: f32,
+    pub emoji_id: Option<String>,
+    pub emoji_name: Option<String>,
+    pub guild_id: Option<String>,
+    pub available: bool,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StickerPack {
     pub id: String,
     pub name: String,
@@ -286,10 +322,51 @@ pub struct ReferencedMessage {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComponentEmoji {
+    pub id: Option<String>,
+    pub name: Option<String>,
+    #[serde(default)]
+    pub animated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SelectOption {
+    pub label: String,
+    pub value: String,
+    pub description: Option<String>,
+    #[serde(default)]
+    pub default: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MessageComponent {
+    /// 2 = Button, 3 = String Select, 5/6/7/8 = User/Role/Mentionable/Channel Select
+    pub kind: u8,
+    pub custom_id: Option<String>,
+    /// Button style: 1=Primary, 2=Secondary, 3=Success, 4=Danger, 5=Link
+    pub style: Option<u8>,
+    pub label: Option<String>,
+    pub url: Option<String>,
+    pub placeholder: Option<String>,
+    #[serde(default)]
+    pub disabled: bool,
+    pub emoji: Option<ComponentEmoji>,
+    #[serde(default)]
+    pub options: Vec<SelectOption>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MessageActionRow {
+    pub components: Vec<MessageComponent>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Message {
     pub id: String,
     pub channel_id: String,
     pub guild_id: Option<String>,
+    #[serde(default)]
+    pub application_id: Option<String>,
     pub author: UserSummary,
     pub content: String,
     pub timestamp: String,
@@ -309,6 +386,8 @@ pub struct Message {
     pub reactions: Vec<MessageReaction>,
     #[serde(default)]
     pub stickers: Vec<MessageSticker>,
+    #[serde(default)]
+    pub components: Vec<MessageActionRow>,
     pub referenced_message: Option<ReferencedMessage>,
 }
 
@@ -320,6 +399,8 @@ pub struct MessageUpdate {
     pub edited_timestamp: Option<String>,
     #[serde(default)]
     pub embeds: Option<Vec<MessageEmbed>>,
+    #[serde(default)]
+    pub components: Option<Vec<MessageActionRow>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -350,11 +431,19 @@ pub struct GifResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApplicationCommandChoice {
+    pub name: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApplicationCommandOption {
     pub name: String,
     pub description: String,
     pub kind: u8,
     pub required: bool,
+    #[serde(default)]
+    pub choices: Vec<ApplicationCommandChoice>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -362,7 +451,14 @@ pub struct ApplicationCommand {
     pub id: String,
     pub application_id: String,
     pub application_name: String,
+    #[serde(default)]
+    pub application_icon_url: Option<String>,
     pub name: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub subcommand_group: Option<String>,
+    #[serde(default)]
+    pub subcommand: Option<String>,
     pub description: String,
     pub version: String,
     #[serde(default)]
@@ -562,7 +658,8 @@ fn parse_guild_channel_with_view(
     can_view: bool,
 ) -> Option<ChannelSummary> {
     let kind = val.get("type")?.as_u64()? as u8;
-    if !matches!(kind, 0 | 4 | 5) {
+    // 0 = Text, 2 = Voice, 4 = Category, 5 = Announcement, 13 = Stage Voice
+    if !matches!(kind, 0 | 2 | 4 | 5 | 13) {
         return None;
     }
 
@@ -820,12 +917,131 @@ pub fn parse_embeds(val: &Value) -> Vec<MessageEmbed> {
         .unwrap_or_default()
 }
 
+fn parse_single_component(val: &Value) -> Option<MessageComponent> {
+    let kind = val.get("type")?.as_u64()? as u8;
+    if !matches!(kind, 2 | 3 | 5 | 6 | 7 | 8) {
+        return None;
+    }
+    let emoji = val.get("emoji").and_then(|e| {
+        if e.is_null() {
+            return None;
+        }
+        Some(ComponentEmoji {
+            id: e
+                .get("id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            name: e
+                .get("name")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            animated: e.get("animated").and_then(|v| v.as_bool()).unwrap_or(false),
+        })
+    });
+    let options = val
+        .get("options")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|o| {
+                    Some(SelectOption {
+                        label: o.get("label")?.as_str()?.to_string(),
+                        value: o.get("value")?.as_str()?.to_string(),
+                        description: o
+                            .get("description")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string),
+                        default: o.get("default").and_then(|v| v.as_bool()).unwrap_or(false),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Some(MessageComponent {
+        kind,
+        custom_id: val
+            .get("custom_id")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+        style: val.get("style").and_then(|v| v.as_u64()).map(|n| n as u8),
+        label: val
+            .get("label")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        url: val
+            .get("url")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        placeholder: val
+            .get("placeholder")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        disabled: val.get("disabled").and_then(|v| v.as_bool()).unwrap_or(false),
+        emoji,
+        options,
+    })
+}
+
+fn collect_component_rows(val: &Value, out: &mut Vec<MessageActionRow>) {
+    let Some(arr) = val.as_array() else {
+        return;
+    };
+    for node in arr {
+        let kind = node.get("type").and_then(|v| v.as_u64()).unwrap_or(0) as u8;
+        if kind == 1 {
+            // Standard Action Row
+            let items: Vec<MessageComponent> = node
+                .get("components")
+                .and_then(|v| v.as_array())
+                .map(|children| children.iter().filter_map(parse_single_component).collect())
+                .unwrap_or_default();
+            if !items.is_empty() {
+                out.push(MessageActionRow { components: items });
+            }
+        } else if let Some(acc) = node.get("accessory").and_then(parse_single_component) {
+            // Components V2 Section accessory button
+            out.push(MessageActionRow {
+                components: vec![acc],
+            });
+        } else if let Some(nested) = node.get("components") {
+            // Components V2 Container
+            collect_component_rows(nested, out);
+        } else if let Some(single) = parse_single_component(node) {
+            out.push(MessageActionRow {
+                components: vec![single],
+            });
+        }
+    }
+}
+
+pub fn parse_components(val: &Value) -> Vec<MessageActionRow> {
+    let mut rows = Vec::new();
+    collect_component_rows(val, &mut rows);
+    rows
+}
+
 pub fn parse_message(val: &Value) -> Option<Message> {
     let id = val.get("id")?.as_str()?.to_string();
     let channel_id = val.get("channel_id")?.as_str()?.to_string();
     let guild_id = val
         .get("guild_id")
         .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let application_id = val
+        .get("application_id")
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+            val.get("interaction_metadata")
+                .and_then(|m| m.get("application_id"))
+                .and_then(|v| v.as_str())
+        })
         .map(str::to_string);
     let author = val.get("author").and_then(parse_user_summary)?;
     let content = val
@@ -983,10 +1199,16 @@ pub fn parse_message(val: &Value) -> Option<Message> {
         })
     });
 
+    let components = val
+        .get("components")
+        .map(parse_components)
+        .unwrap_or_default();
+
     Some(Message {
         id,
         channel_id,
         guild_id,
+        application_id,
         author,
         content,
         timestamp,
@@ -999,6 +1221,7 @@ pub fn parse_message(val: &Value) -> Option<Message> {
         embeds,
         reactions,
         stickers,
+        components,
         referenced_message,
     })
 }
@@ -1954,6 +2177,217 @@ pub async fn toggle_reaction(
     Ok(())
 }
 
+fn parse_leaf_command_options(raw_opts: Option<&Value>) -> Vec<ApplicationCommandOption> {
+    raw_opts
+        .and_then(|v| v.as_array())
+        .map(|oarr| {
+            oarr.iter()
+                .filter_map(|opt| {
+                    let kind = opt.get("type")?.as_u64()? as u8;
+                    if kind == 1 || kind == 2 {
+                        return None;
+                    }
+                    let choices = opt
+                        .get("choices")
+                        .and_then(|v| v.as_array())
+                        .map(|carr| {
+                            carr.iter()
+                                .filter_map(|ch| {
+                                    let cname = ch.get("name")?.as_str()?.to_string();
+                                    let cval = ch.get("value")?;
+                                    let val_str = match cval {
+                                        Value::String(s) => s.clone(),
+                                        Value::Number(n) => n.to_string(),
+                                        Value::Bool(b) => b.to_string(),
+                                        _ => return None,
+                                    };
+                                    Some(ApplicationCommandChoice {
+                                        name: cname,
+                                        value: val_str,
+                                    })
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    Some(ApplicationCommandOption {
+                        name: opt.get("name")?.as_str()?.to_string(),
+                        description: opt
+                            .get("description")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        kind,
+                        required: opt
+                            .get("required")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false),
+                        choices,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub(crate) fn parse_application_command_index(json: &Value) -> Vec<ApplicationCommand> {
+    let mut app_meta: HashMap<String, (String, Option<String>)> = HashMap::new();
+    if let Some(apps) = json.get("applications").and_then(|v| v.as_array()) {
+        for app in apps {
+            if let (Some(id), Some(name)) = (
+                app.get("id").and_then(|v| v.as_str()),
+                app.get("name").and_then(|v| v.as_str()),
+            ) {
+                let icon_url = app
+                    .get("icon")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(|hash| {
+                        format!(
+                            "https://cdn.discordapp.com/app-icons/{id}/{hash}.webp?size=64"
+                        )
+                    });
+                app_meta.insert(id.to_string(), (name.to_string(), icon_url));
+            }
+        }
+    }
+
+    let mut commands = Vec::new();
+    let Some(arr) = json.get("application_commands").and_then(|v| v.as_array()) else {
+        return commands;
+    };
+
+    for cmd in arr {
+        // Only include CHAT_INPUT slash commands (type 1 or omitted).
+        let cmd_type = cmd.get("type").and_then(|v| v.as_u64()).unwrap_or(1);
+        if cmd_type != 1 {
+            continue;
+        }
+        let Some(id) = cmd.get("id").and_then(|v| v.as_str()).map(String::from) else {
+            continue;
+        };
+        let Some(application_id) = cmd
+            .get("application_id")
+            .and_then(|v| v.as_str())
+            .map(String::from)
+        else {
+            continue;
+        };
+        let Some(name) = cmd.get("name").and_then(|v| v.as_str()).map(String::from) else {
+            continue;
+        };
+        let description = cmd
+            .get("description")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let version = cmd
+            .get("version")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&id)
+            .to_string();
+        let (application_name, application_icon_url) = app_meta
+            .get(&application_id)
+            .cloned()
+            .unwrap_or_else(|| ("App".to_string(), None));
+
+        let raw_options = cmd.get("options").and_then(|v| v.as_array());
+        let has_subcommands = raw_options.is_some_and(|oarr| {
+            oarr.iter()
+                .any(|o| matches!(o.get("type").and_then(|v| v.as_u64()), Some(1 | 2)))
+        });
+
+        if has_subcommands {
+            if let Some(oarr) = raw_options {
+                for opt in oarr {
+                    let kind = opt.get("type").and_then(|v| v.as_u64()).unwrap_or(0);
+                    if kind == 1 {
+                        // Direct subcommand: /cmd sub
+                        let Some(sub_name) = opt.get("name").and_then(|v| v.as_str()) else {
+                            continue;
+                        };
+                        let sub_desc = opt
+                            .get("description")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(&description)
+                            .to_string();
+                        commands.push(ApplicationCommand {
+                            id: id.clone(),
+                            application_id: application_id.clone(),
+                            application_name: application_name.clone(),
+                            application_icon_url: application_icon_url.clone(),
+                            name: name.clone(),
+                            display_name: format!("{name} {sub_name}"),
+                            subcommand_group: None,
+                            subcommand: Some(sub_name.to_string()),
+                            description: sub_desc,
+                            version: version.clone(),
+                            options: parse_leaf_command_options(opt.get("options")),
+                        });
+                    } else if kind == 2 {
+                        // Subcommand group: /cmd group sub
+                        let Some(group_name) = opt.get("name").and_then(|v| v.as_str()) else {
+                            continue;
+                        };
+                        if let Some(sub_arr) = opt.get("options").and_then(|v| v.as_array()) {
+                            for sub in sub_arr {
+                                if sub.get("type").and_then(|v| v.as_u64()) != Some(1) {
+                                    continue;
+                                }
+                                let Some(sub_name) = sub.get("name").and_then(|v| v.as_str()) else {
+                                    continue;
+                                };
+                                let sub_desc = sub
+                                    .get("description")
+                                    .and_then(|v| v.as_str())
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or(&description)
+                                    .to_string();
+                                commands.push(ApplicationCommand {
+                                    id: id.clone(),
+                                    application_id: application_id.clone(),
+                                    application_name: application_name.clone(),
+                                    application_icon_url: application_icon_url.clone(),
+                                    name: name.clone(),
+                                    display_name: format!("{name} {group_name} {sub_name}"),
+                                    subcommand_group: Some(group_name.to_string()),
+                                    subcommand: Some(sub_name.to_string()),
+                                    description: sub_desc,
+                                    version: version.clone(),
+                                    options: parse_leaf_command_options(sub.get("options")),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            commands.push(ApplicationCommand {
+                id,
+                application_id,
+                application_name,
+                application_icon_url,
+                display_name: name.clone(),
+                name,
+                subcommand_group: None,
+                subcommand: None,
+                description,
+                version,
+                options: parse_leaf_command_options(cmd.get("options")),
+            });
+        }
+    }
+
+    commands.sort_by(|a, b| {
+        a.application_name
+            .to_lowercase()
+            .cmp(&b.application_name.to_lowercase())
+            .then_with(|| a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase()))
+    });
+
+    commands
+}
+
 pub async fn fetch_application_commands(
     client: &reqwest::Client,
     token: &str,
@@ -1966,91 +2400,12 @@ pub async fn fetch_application_commands(
     };
 
     let json = request_json(client, token, Method::GET, &path, None).await?;
-
-    let mut app_names: HashMap<String, String> = HashMap::new();
-    if let Some(apps) = json.get("applications").and_then(|v| v.as_array()) {
-        for app in apps {
-            if let (Some(id), Some(name)) = (
-                app.get("id").and_then(|v| v.as_str()),
-                app.get("name").and_then(|v| v.as_str()),
-            ) {
-                app_names.insert(id.to_string(), name.to_string());
-            }
-        }
-    }
-
-    let commands = json
-        .get("application_commands")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|cmd| {
-                    // Only include CHAT_INPUT slash commands (type 1 or omitted).
-                    let cmd_type = cmd.get("type").and_then(|v| v.as_u64()).unwrap_or(1);
-                    if cmd_type != 1 {
-                        return None;
-                    }
-                    let id = cmd.get("id")?.as_str()?.to_string();
-                    let application_id = cmd.get("application_id")?.as_str()?.to_string();
-                    let name = cmd.get("name")?.as_str()?.to_string();
-                    let description = cmd
-                        .get("description")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let version = cmd
-                        .get("version")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or(&id)
-                        .to_string();
-                    let application_name = app_names
-                        .get(&application_id)
-                        .cloned()
-                        .unwrap_or_else(|| "App".to_string());
-
-                    let options = cmd
-                        .get("options")
-                        .and_then(|v| v.as_array())
-                        .map(|oarr| {
-                            oarr.iter()
-                                .filter_map(|opt| {
-                                    let kind = opt.get("type")?.as_u64()? as u8;
-                                    // Skip nested subcommands (1, 2) for flat input simplicity.
-                                    if kind == 1 || kind == 2 {
-                                        return None;
-                                    }
-                                    Some(ApplicationCommandOption {
-                                        name: opt.get("name")?.as_str()?.to_string(),
-                                        description: opt
-                                            .get("description")
-                                            .and_then(|v| v.as_str())
-                                            .unwrap_or("")
-                                            .to_string(),
-                                        kind,
-                                        required: opt
-                                            .get("required")
-                                            .and_then(|v| v.as_bool())
-                                            .unwrap_or(false),
-                                    })
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
-
-                    Some(ApplicationCommand {
-                        id,
-                        application_id,
-                        application_name,
-                        name,
-                        description,
-                        version,
-                        options,
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
+    let commands = parse_application_command_index(&json);
+    eprintln!(
+        "[discclient::commands] fetched {} slash commands from {}",
+        commands.len(),
+        path
+    );
     Ok(commands)
 }
 
@@ -2060,10 +2415,13 @@ pub async fn invoke_slash_command(
     token: &str,
     channel_id: &str,
     guild_id: Option<&str>,
+    session_id: &str,
     command_id: &str,
     application_id: &str,
     version: &str,
     name: &str,
+    subcommand_group: Option<&str>,
+    subcommand: Option<&str>,
     options: &[SlashCommandOptionInput],
 ) -> Result<(), String> {
     let nonce = std::time::SystemTime::now()
@@ -2075,21 +2433,28 @@ pub async fn invoke_slash_command(
         .iter()
         .filter(|o| !o.value.trim().is_empty())
         .map(|o| {
+            let trimmed = o.value.trim();
             let val: Value = match o.kind {
-                4 => o
-                    .value
-                    .trim()
+                4 => trimmed
                     .parse::<i64>()
                     .map(Value::from)
-                    .unwrap_or_else(|_| Value::from(o.value.trim())),
-                5 => Value::from(o.value.trim().eq_ignore_ascii_case("true")),
-                10 => o
-                    .value
-                    .trim()
+                    .unwrap_or_else(|_| Value::from(trimmed)),
+                5 => Value::from(trimmed.eq_ignore_ascii_case("true")),
+                // User (6), Channel (7), Role (8), Mentionable (9): accept raw ID or <@id>/<#id>/<@&id>
+                6..=9 => {
+                    let cleaned = trimmed
+                        .trim_start_matches("<@!")
+                        .trim_start_matches("<@&")
+                        .trim_start_matches("<@")
+                        .trim_start_matches("<#")
+                        .trim_end_matches('>');
+                    Value::from(cleaned)
+                }
+                10 => trimmed
                     .parse::<f64>()
                     .map(Value::from)
-                    .unwrap_or_else(|_| Value::from(o.value.trim())),
-                _ => Value::from(o.value.trim()),
+                    .unwrap_or_else(|_| Value::from(trimmed)),
+                _ => Value::from(trimmed),
             };
             serde_json::json!({
                 "type": o.kind,
@@ -2099,19 +2464,88 @@ pub async fn invoke_slash_command(
         })
         .collect();
 
+    let final_options: Vec<Value> = match (
+        subcommand_group.filter(|s| !s.is_empty()),
+        subcommand.filter(|s| !s.is_empty()),
+    ) {
+        (Some(group), Some(sub)) => vec![serde_json::json!({
+            "type": 2,
+            "name": group,
+            "options": [{
+                "type": 1,
+                "name": sub,
+                "options": encoded_options,
+            }]
+        })],
+        (None, Some(sub)) => vec![serde_json::json!({
+            "type": 1,
+            "name": sub,
+            "options": encoded_options,
+        })],
+        _ => encoded_options,
+    };
+
     let mut payload = serde_json::json!({
         "type": 2,
         "application_id": application_id,
         "channel_id": channel_id,
-        "session_id": "discclient-session",
+        "session_id": session_id,
         "nonce": nonce,
         "data": {
             "version": version,
             "id": command_id,
             "name": name,
             "type": 1,
-            "options": encoded_options,
+            "options": final_options,
         }
+    });
+
+    if let Some(gid) = guild_id.filter(|s| !s.is_empty()) {
+        payload["guild_id"] = serde_json::json!(gid);
+    }
+
+    request_json(client, token, Method::POST, "/interactions", Some(payload)).await?;
+    Ok(())
+}
+
+/// Sends a Discord Message Component Interaction (`type: 3`) when clicking a bot button
+/// or picking an option in a bot select menu.
+#[allow(clippy::too_many_arguments)]
+pub async fn click_message_component(
+    client: &reqwest::Client,
+    token: &str,
+    channel_id: &str,
+    guild_id: Option<&str>,
+    message_id: &str,
+    application_id: &str,
+    session_id: &str,
+    message_flags: u64,
+    component_type: u8,
+    custom_id: &str,
+    values: Option<Vec<String>>,
+) -> Result<(), String> {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos().to_string())
+        .unwrap_or_else(|_| "1".to_string());
+
+    let mut data = serde_json::json!({
+        "component_type": component_type,
+        "custom_id": custom_id,
+    });
+    if let Some(vals) = values {
+        data["values"] = serde_json::json!(vals);
+    }
+
+    let mut payload = serde_json::json!({
+        "type": 3,
+        "nonce": nonce,
+        "channel_id": channel_id,
+        "message_flags": message_flags,
+        "message_id": message_id,
+        "application_id": application_id,
+        "session_id": session_id,
+        "data": data,
     });
 
     if let Some(gid) = guild_id.filter(|s| !s.is_empty()) {
@@ -3833,6 +4267,215 @@ pub async fn send_voice_message(
         .ok_or_else(|| "Voice message sent, but Discord returned an unexpected response.".to_string())
 }
 
+// --- Voice States, DM Calls & Discord Server Soundboard ---
+
+pub fn parse_voice_state(val: &Value, fallback_guild_id: Option<&str>) -> Option<VoiceStateInfo> {
+    let user_id = val.get("user_id")?.as_str()?.to_string();
+    let session_id = val
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let guild_id = val
+        .get("guild_id")
+        .and_then(|v| v.as_str())
+        .or(fallback_guild_id)
+        .map(str::to_string);
+    let channel_id = val
+        .get("channel_id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let user = val
+        .get("member")
+        .and_then(|m| m.get("user"))
+        .and_then(parse_user_summary);
+
+    Some(VoiceStateInfo {
+        guild_id,
+        channel_id,
+        user_id,
+        session_id,
+        deaf: val.get("deaf").and_then(|v| v.as_bool()).unwrap_or(false),
+        mute: val.get("mute").and_then(|v| v.as_bool()).unwrap_or(false),
+        self_deaf: val
+            .get("self_deaf")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        self_mute: val
+            .get("self_mute")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        self_stream: val
+            .get("self_stream")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        self_video: val
+            .get("self_video")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        suppress: val
+            .get("suppress")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        user,
+    })
+}
+
+fn parse_soundboard_sound(val: &Value, fallback_guild_id: Option<&str>) -> Option<GuildSoundboardSound> {
+    let sound_id = val.get("sound_id")?.as_str()?.to_string();
+    let name = val
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("Sound")
+        .to_string();
+    let volume = val.get("volume").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+    let emoji_id = val
+        .get("emoji_id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let emoji_name = val
+        .get("emoji_name")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let guild_id = val
+        .get("guild_id")
+        .and_then(|v| v.as_str())
+        .or(fallback_guild_id)
+        .map(str::to_string);
+    let available = val
+        .get("available")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let url = format!("https://cdn.discordapp.com/soundboard-sounds/{sound_id}");
+
+    Some(GuildSoundboardSound {
+        sound_id,
+        name,
+        volume,
+        emoji_id,
+        emoji_name,
+        guild_id,
+        available,
+        url,
+    })
+}
+
+pub async fn fetch_guild_soundboard_sounds(
+    client: &reqwest::Client,
+    token: &str,
+    guild_id: Option<&str>,
+) -> Result<Vec<GuildSoundboardSound>, String> {
+    let mut sounds = Vec::new();
+    if let Some(gid) = guild_id.filter(|s| !s.is_empty()) {
+        if let Ok(val) = request_json(
+            client,
+            token,
+            Method::GET,
+            &format!("/guilds/{gid}/soundboard-sounds"),
+            None,
+        )
+        .await
+        {
+            if let Some(arr) = val
+                .get("items")
+                .and_then(|v| v.as_array())
+                .or_else(|| val.as_array())
+            {
+                for item in arr {
+                    if let Some(s) = parse_soundboard_sound(item, Some(gid)) {
+                        sounds.push(s);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Ok(val) = request_json(
+        client,
+        token,
+        Method::GET,
+        "/soundboard-default-sounds",
+        None,
+    )
+    .await
+    {
+        if let Some(arr) = val.as_array() {
+            for item in arr {
+                if let Some(s) = parse_soundboard_sound(item, None) {
+                    if !sounds.iter().any(|existing| existing.sound_id == s.sound_id) {
+                        sounds.push(s);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(sounds)
+}
+
+pub async fn send_guild_soundboard_sound(
+    client: &reqwest::Client,
+    token: &str,
+    channel_id: &str,
+    sound_id: &str,
+    source_guild_id: Option<&str>,
+) -> Result<(), String> {
+    let mut body = serde_json::json!({
+        "sound_id": sound_id,
+    });
+    if let Some(gid) = source_guild_id.filter(|s| !s.is_empty()) {
+        body["source_guild_id"] = Value::String(gid.to_string());
+    }
+    let _ = request_json(
+        client,
+        token,
+        Method::POST,
+        &format!("/channels/{channel_id}/send-soundboard-sound"),
+        Some(body),
+    )
+    .await?;
+    Ok(())
+}
+
+pub async fn ring_dm_call(
+    client: &reqwest::Client,
+    token: &str,
+    channel_id: &str,
+    recipients: Option<Vec<String>>,
+) -> Result<(), String> {
+    let body = serde_json::json!({
+        "recipients": recipients,
+    });
+    let _ = request_json(
+        client,
+        token,
+        Method::POST,
+        &format!("/channels/{channel_id}/call/ring"),
+        Some(body),
+    )
+    .await?;
+    Ok(())
+}
+
+pub async fn stop_ringing_dm_call(
+    client: &reqwest::Client,
+    token: &str,
+    channel_id: &str,
+) -> Result<(), String> {
+    let _ = request_json(
+        client,
+        token,
+        Method::POST,
+        &format!("/channels/{channel_id}/call/stop-ringing"),
+        Some(serde_json::json!({ "recipients": Value::Null })),
+    )
+    .await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -3969,6 +4612,49 @@ mod tests {
     }
 
     #[test]
+    fn parses_bot_message_action_rows_buttons_and_selects() {
+        let msg = parse_message(&json!({
+            "id": "5001",
+            "channel_id": "2",
+            "application_id": "999000",
+            "author": { "id": "999000", "username": "HelperBot", "discriminator": "0001", "avatar": null },
+            "content": "Choose an option:",
+            "timestamp": "2026-01-01T00:00:00Z",
+            "components": [
+                {
+                    "type": 1,
+                    "components": [
+                        { "type": 2, "style": 1, "label": "Confirm", "custom_id": "btn_ok" },
+                        { "type": 2, "style": 5, "label": "Docs", "url": "https://example.com" }
+                    ]
+                },
+                {
+                    "type": 1,
+                    "components": [
+                        {
+                            "type": 3,
+                            "custom_id": "sel_role",
+                            "placeholder": "Pick role",
+                            "options": [
+                                { "label": "Gamer", "value": "gamer", "description": "Play games" }
+                            ]
+                        }
+                    ]
+                }
+            ]
+        }))
+        .unwrap();
+
+        assert_eq!(msg.application_id.as_deref(), Some("999000"));
+        assert_eq!(msg.components.len(), 2);
+        assert_eq!(msg.components[0].components.len(), 2);
+        assert_eq!(msg.components[0].components[0].label.as_deref(), Some("Confirm"));
+        assert_eq!(msg.components[0].components[1].style, Some(5));
+        assert_eq!(msg.components[1].components[0].kind, 3);
+        assert_eq!(msg.components[1].components[0].options[0].value, "gamer");
+    }
+
+    #[test]
     fn sanitizes_quotes_and_auth_prefixes() {
         assert_eq!(normalize_token("\"\"abc.def.ghi\"\""), "abc.def.ghi");
         assert_eq!(normalize_token("Bearer abc.def.ghi"), "abc.def.ghi");
@@ -4032,7 +4718,8 @@ mod tests {
         .unwrap();
 
         assert_eq!(guild.name, "Dev Hub");
-        assert_eq!(guild.channels.len(), 2);
+        assert_eq!(guild.channels.len(), 3);
+        assert!(guild.channels.iter().any(|c| c.kind == 2 && c.name == "Voice"));
         assert_eq!(guild.emojis.len(), 2);
         assert_eq!(guild.emojis[0].name, "shipit");
         assert!(guild.emojis[1].animated);
@@ -4164,5 +4851,85 @@ mod tests {
         assert_eq!(og.site_name.as_deref(), Some("GitHub"));
         assert!(!super::is_safe_public_http_url("http://127.0.0.1:8080/secret"));
         assert!(super::is_safe_public_http_url("https://medal.tv/games/valorant/clips/abc"));
+    }
+
+    #[test]
+    fn parses_application_command_index_including_subcommands_groups_and_choices() {
+        let raw = serde_json::json!({
+            "applications": [
+                { "id": "500", "name": "Carl-bot", "icon": "abc123" }
+            ],
+            "application_commands": [
+                {
+                    "id": "1",
+                    "type": 1,
+                    "application_id": "500",
+                    "version": "10",
+                    "name": "ping",
+                    "description": "Check latency"
+                },
+                {
+                    "id": "2",
+                    "type": 1,
+                    "application_id": "500",
+                    "version": "20",
+                    "name": "config",
+                    "description": "Server configuration",
+                    "options": [
+                        {
+                            "type": 1,
+                            "name": "view",
+                            "description": "View current config"
+                        },
+                        {
+                            "type": 2,
+                            "name": "welcome",
+                            "description": "Welcome settings",
+                            "options": [
+                                {
+                                    "type": 1,
+                                    "name": "set",
+                                    "description": "Set welcome mode",
+                                    "options": [
+                                        {
+                                            "type": 3,
+                                            "name": "mode",
+                                            "description": "Mode",
+                                            "required": true,
+                                            "choices": [
+                                                { "name": "Embed", "value": "embed" },
+                                                { "name": "Text", "value": "text" }
+                                            ]
+                                        }
+                                    ]
+                                }
+                            ]
+                        }
+                    ]
+                }
+            ]
+        });
+
+        let cmds = super::parse_application_command_index(&raw);
+        assert_eq!(cmds.len(), 3);
+        assert_eq!(cmds[0].display_name, "config view");
+        assert_eq!(cmds[0].name, "config");
+        assert_eq!(cmds[0].subcommand.as_deref(), Some("view"));
+        assert_eq!(cmds[0].subcommand_group, None);
+        assert!(cmds[0]
+            .application_icon_url
+            .as_deref()
+            .unwrap()
+            .contains("/app-icons/500/abc123.webp"));
+
+        assert_eq!(cmds[1].display_name, "config welcome set");
+        assert_eq!(cmds[1].subcommand_group.as_deref(), Some("welcome"));
+        assert_eq!(cmds[1].subcommand.as_deref(), Some("set"));
+        assert_eq!(cmds[1].options.len(), 1);
+        assert_eq!(cmds[1].options[0].choices.len(), 2);
+        assert_eq!(cmds[1].options[0].choices[0].value, "embed");
+
+        assert_eq!(cmds[2].display_name, "ping");
+        assert_eq!(cmds[2].subcommand, None);
     }
 }

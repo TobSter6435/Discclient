@@ -29,6 +29,7 @@ import {
   ProfileOverridesMap,
   UploadFile,
   UserSummary,
+  clickMessageComponent,
   deleteMessage,
   displayNameOf,
   downloadMediaFile,
@@ -54,6 +55,7 @@ import {
   IconArrowUp,
   IconBookmark,
   IconCheck,
+  IconClose,
   IconDownload,
   IconExternalLink,
   IconFile,
@@ -138,6 +140,7 @@ interface ChatViewProps {
   onRetryQueuedAction?: (actionId: number) => void;
   onCancelQueuedAction?: (actionId: number, channelId: string, tempId: string) => void;
   onOfflineActionQueued?: () => void;
+  onDismissDeletedMessage?: (channelId: string, messageId: string) => void;
   onNotify?: (msg: string) => void;
 }
 
@@ -1602,6 +1605,8 @@ interface MessageRowProps {
   onOpenMessageMenu: (e: ReactMouseEvent, msg: Message) => void;
   onRetryQueuedAction?: (actionId: number) => void;
   onCancelQueuedAction?: (actionId: number, channelId: string, tempId: string) => void;
+  onDismissDeletedMessage?: (channelId: string, messageId: string) => void;
+  onNotify?: (msg: string) => void;
 }
 
 const MessageRow = memo(function MessageRow({
@@ -1638,12 +1643,40 @@ const MessageRow = memo(function MessageRow({
   onOpenMessageMenu,
   onRetryQueuedAction,
   onCancelQueuedAction,
+  onDismissDeletedMessage,
+  onNotify,
 }: MessageRowProps) {
   const [historyOpen, setHistoryOpen] = useState(false);
   const [noiseRevealed, setNoiseRevealed] = useState(false);
+  const [busyCompId, setBusyCompId] = useState<string | null>(null);
   const embeds = msg.embeds ?? [];
   const reactions = msg.reactions ?? [];
   const stickers = msg.stickers ?? [];
+  const components = msg.components ?? [];
+
+  const handleBotComponentInteract = useCallback(
+    async (customId: string, componentType: number, values?: string[]) => {
+      if (busyCompId) return;
+      setBusyCompId(customId);
+      try {
+        await clickMessageComponent({
+          channelId: msg.channel_id,
+          guildId: msg.guild_id ?? null,
+          messageId: msg.id,
+          applicationId: msg.application_id ?? msg.author.id,
+          customId,
+          componentType,
+          values,
+          messageFlags: msg.flags ?? 0,
+        });
+      } catch (err) {
+        onNotify?.(formatError(err));
+      } finally {
+        setBusyCompId(null);
+      }
+    },
+    [busyCompId, msg.application_id, msg.author.id, msg.channel_id, msg.flags, msg.guild_id, msg.id, onNotify]
+  );
   const localThemesOn = isPluginOn(settings, "local_profile_themes");
   const exactTimestampsOn = isPluginOn(settings, "exact_timestamps");
   const doubleClickOn = isPluginOn(settings, "double_click_actions");
@@ -1896,7 +1929,23 @@ const MessageRow = memo(function MessageRow({
                 </time>
               )}
               {isDeletedLocally && (
-                <span className="msg-deleted-badge">(deleted)</span>
+                <span className="msg-deleted-wrap">
+                  <span className="msg-deleted-badge">DELETED</span>
+                  {onDismissDeletedMessage && (
+                    <button
+                      type="button"
+                      className="msg-deleted-dismiss"
+                      title="Hide this deleted message"
+                      aria-label="Hide this deleted message"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onDismissDeletedMessage(msg.channel_id, msg.id);
+                      }}
+                    >
+                      <IconClose size={10} />
+                    </button>
+                  )}
+                </span>
               )}
               {msg.queuedOffline && (
                 <span className="msg-queued-chip">
@@ -2002,6 +2051,54 @@ const MessageRow = memo(function MessageRow({
                     {grouped && msg.pending && (
                       <span className="msg-edited">Sending…</span>
                     )}
+                    {grouped && isDeletedLocally && (
+                      <span className="msg-deleted-wrap msg-deleted-wrap-inline">
+                        <span className="msg-deleted-badge msg-deleted-badge-inline">
+                          DELETED
+                        </span>
+                        {onDismissDeletedMessage && (
+                          <button
+                            type="button"
+                            className="msg-deleted-dismiss"
+                            title="Hide this deleted message"
+                            aria-label="Hide this deleted message"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onDismissDeletedMessage(msg.channel_id, msg.id);
+                            }}
+                          >
+                            <IconClose size={10} />
+                          </button>
+                        )}
+                      </span>
+                    )}
+                  </div>
+                )}
+              {grouped &&
+                isDeletedLocally &&
+                (!msg.content ||
+                  isBareUnfurledMediaLink ||
+                  Boolean(standaloneDirectMedia)) && (
+                  <div className="msg-deleted-orphan">
+                    <span className="msg-deleted-wrap">
+                      <span className="msg-deleted-badge msg-deleted-badge-inline">
+                        DELETED
+                      </span>
+                      {onDismissDeletedMessage && (
+                        <button
+                          type="button"
+                          className="msg-deleted-dismiss"
+                          title="Hide this deleted message"
+                          aria-label="Hide this deleted message"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onDismissDeletedMessage(msg.channel_id, msg.id);
+                          }}
+                        >
+                          <IconClose size={10} />
+                        </button>
+                      )}
+                    </span>
                   </div>
                 )}
 
@@ -2277,6 +2374,143 @@ const MessageRow = memo(function MessageRow({
                 </div>
               )}
 
+              {components.length > 0 && (
+                <div className="msg-components">
+                  {components.map((row, rIdx) => (
+                    <div key={rIdx} className="msg-action-row">
+                      {row.components.map((comp, cIdx) => {
+                        const emojiNode = comp.emoji ? (
+                          comp.emoji.id ? (
+                            <img
+                              className="bot-btn-emoji-img"
+                              src={`https://cdn.discordapp.com/emojis/${comp.emoji.id}.${
+                                comp.emoji.animated ? "gif" : "webp"
+                              }?size=32`}
+                              alt={comp.emoji.name ?? ""}
+                              loading="lazy"
+                            />
+                          ) : comp.emoji.name ? (
+                            <span className="bot-btn-emoji-char">
+                              {comp.emoji.name}
+                            </span>
+                          ) : null
+                        ) : null;
+
+                        if (comp.kind === 2) {
+                          const styleClass =
+                            comp.style === 1
+                              ? "bot-btn-primary"
+                              : comp.style === 3
+                                ? "bot-btn-success"
+                                : comp.style === 4
+                                  ? "bot-btn-danger"
+                                  : comp.style === 5
+                                    ? "bot-btn-link"
+                                    : "bot-btn-secondary";
+
+                          if (comp.style === 5 && comp.url) {
+                            return (
+                              <a
+                                key={cIdx}
+                                href={comp.url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className={`bot-btn ${styleClass}${comp.disabled ? " is-disabled" : ""}`}
+                              >
+                                {emojiNode}
+                                {comp.label && <span>{comp.label}</span>}
+                                <IconExternalLink size={12} />
+                              </a>
+                            );
+                          }
+
+                          const cid = comp.custom_id ?? `btn-${rIdx}-${cIdx}`;
+                          const isBusy = busyCompId === cid;
+                          return (
+                            <button
+                              key={cid}
+                              type="button"
+                              className={`bot-btn ${styleClass}${isBusy ? " is-loading" : ""}`}
+                              disabled={
+                                comp.disabled ||
+                                !comp.custom_id ||
+                                busyCompId !== null
+                              }
+                              onClick={() => {
+                                if (comp.custom_id) {
+                                  void handleBotComponentInteract(
+                                    comp.custom_id,
+                                    2
+                                  );
+                                }
+                              }}
+                            >
+                              {emojiNode}
+                              {comp.label && <span>{comp.label}</span>}
+                              {isBusy && (
+                                <span
+                                  className="bot-btn-spinner"
+                                  aria-hidden="true"
+                                />
+                              )}
+                            </button>
+                          );
+                        }
+
+                        if (
+                          comp.kind === 3 ||
+                          comp.kind === 5 ||
+                          comp.kind === 6 ||
+                          comp.kind === 7 ||
+                          comp.kind === 8
+                        ) {
+                          const cid = comp.custom_id ?? `sel-${rIdx}-${cIdx}`;
+                          const defaultVal =
+                            comp.options.find((o) => o.default)?.value ?? "";
+                          return (
+                            <select
+                              key={cid}
+                              className="bot-select"
+                              defaultValue={defaultVal}
+                              disabled={
+                                comp.disabled ||
+                                !comp.custom_id ||
+                                busyCompId !== null ||
+                                comp.options.length === 0
+                              }
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                if (val && comp.custom_id) {
+                                  void handleBotComponentInteract(
+                                    comp.custom_id,
+                                    comp.kind,
+                                    [val]
+                                  );
+                                }
+                              }}
+                            >
+                              <option value="" disabled>
+                                {comp.placeholder || "Make a selection…"}
+                              </option>
+                              {comp.options.map((opt) => (
+                                <option key={opt.value} value={opt.value}>
+                                  {opt.label}
+                                  {opt.description
+                                    ? ` — ${opt.description}`
+                                    : ""}
+                                </option>
+                              ))}
+                            </select>
+                          );
+                        }
+
+                        return null;
+                      })}
+                    </div>
+                  ))}
+                </div>
+              )}
+
               {declutter.showReactions && reactions.length > 0 && (
                 <div className="msg-reactions">
                   {reactions.map((r) => {
@@ -2417,6 +2651,7 @@ export function ChatView({
   onRetryQueuedAction,
   onCancelQueuedAction,
   onOfflineActionQueued,
+  onDismissDeletedMessage,
   onNotify,
 }: ChatViewProps) {
   const [loading, setLoading] = useState(!hasCachedChannel && !isLocked);
@@ -2584,11 +2819,13 @@ export function ChatView({
       stickToBottomRef.current = true;
 
       let showedCached = alreadyCached;
+      const loggerEnabled = isPluginOn(settings, "message_logger");
       if (!showedCached) {
         setLoading(true);
-        const rustCached = await getCachedMessages(targetChannelId).catch(
-          () => null
-        );
+        const rustCached = await getCachedMessages(
+          targetChannelId,
+          loggerEnabled
+        ).catch(() => null);
         if (loadedChannelRef.current !== targetChannelId) return;
         if (rustCached && rustCached.length > 0) {
           onSetMessages(targetChannelId, rustCached);
@@ -3734,6 +3971,8 @@ export function ChatView({
                         onOpenMessageMenu={handleOpenMessageMenu}
                         onRetryQueuedAction={onRetryQueuedAction}
                         onCancelQueuedAction={onCancelQueuedAction}
+                        onDismissDeletedMessage={onDismissDeletedMessage}
+                        onNotify={onNotify}
                       />
                     );
                   })}

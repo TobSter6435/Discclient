@@ -219,6 +219,7 @@ export const ServerRail = memo(function ServerRail({
   // Drag-and-drop state
   const [draggingGuildId, setDraggingGuildId] = useState<string | null>(null);
   const [dropIntent, setDropIntent] = useState<DropIntent>(null);
+  const [failedIconIds, setFailedIconIds] = useState<Record<string, boolean>>({});
 
   const ctxRef = useRef<HTMLDivElement | null>(null);
 
@@ -745,13 +746,19 @@ export const ServerRail = memo(function ServerRail({
           aria-label={guild.name}
           aria-current={active ? "page" : undefined}
         >
-          {guild.icon_url ? (
+          {guild.icon_url && !failedIconIds[guild.id] ? (
             <img
               className="rail-icon"
               src={guild.icon_url}
               alt=""
               loading="lazy"
+              decoding="async"
               draggable={false}
+              onError={() =>
+                setFailedIconIds((prev) =>
+                  prev[guild.id] ? prev : { ...prev, [guild.id]: true }
+                )
+              }
             />
           ) : (
             <span className="rail-initials">{guildInitials(guild.name)}</span>
@@ -922,14 +929,20 @@ export const ServerRail = memo(function ServerRail({
                   >
                     <span className="folder-mini-grid">
                       {entry.guilds.slice(0, 4).map((g) =>
-                        g.icon_url ? (
+                        g.icon_url && !failedIconIds[g.id] ? (
                           <img
                             key={g.id}
                             className="folder-mini-icon"
                             src={g.icon_url}
                             alt=""
                             loading="lazy"
+                            decoding="async"
                             draggable={false}
+                            onError={() =>
+                              setFailedIconIds((prev) =>
+                                prev[g.id] ? prev : { ...prev, [g.id]: true }
+                              )
+                            }
                           />
                         ) : (
                           <span key={g.id} className="folder-mini-initials">

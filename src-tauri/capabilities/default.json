@@ -1,9 +1,16 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Default capability for the Discclient main window",
-  "windows": ["main"],
+  "description": "Default capability for the Discclient main and stream popout windows",
+  "windows": ["main", "stream-popout-*"],
   "permissions": [
-    "core:default"
+    "core:default",
+    "core:window:allow-set-always-on-top",
+    "core:window:allow-set-fullscreen",
+    "core:window:allow-is-fullscreen",
+    "core:window:allow-close",
+    "core:window:allow-set-focus",
+    "core:window:allow-set-title",
+    "core:window:allow-center"
   ]
 }
