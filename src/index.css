@@ -11096,3 +11096,412 @@ body {
   border-color: #5865f2;
   color: #ffffff;
 }
+
+/* ============================================================================
+ * Phase 1: 60fps CSS Containment & Auto Low-Power Unfocused Mode
+ * ========================================================================== */
+
+.msg-row {
+  contain: layout style;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 56px;
+}
+
+.rail-scroll,
+.sidebar-scroll {
+  contain: layout style;
+}
+
+html.app-low-power *,
+html.app-low-power *::before,
+html.app-low-power *::after {
+  animation-play-state: paused !important;
+  transition-duration: 0.001ms !important;
+}
+
+/* ============================================================================
+ * Phase 3: Server Creation, Admin Suite & Voice Moderation
+ * ========================================================================== */
+
+.rail-add-btn {
+  background: var(--bg-elevated);
+  color: var(--success);
+  font-size: 22px;
+  font-weight: 400;
+  border: 1px dashed color-mix(in srgb, var(--success) 45%, transparent);
+}
+
+.rail-add-btn:hover {
+  background: var(--success);
+  color: #ffffff;
+  border-style: solid;
+}
+
+.voice-flag-server-mod {
+  color: #f04747;
+  display: inline-flex;
+  align-items: center;
+}
+
+.channel-row-wrap.is-voice-drop-target {
+  outline: 2px solid var(--accent);
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+}
+
+.voice-mod-section {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.create-server-modal {
+  width: min(460px, calc(100vw - 32px));
+}
+
+.create-server-tabs {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 6px;
+  margin-bottom: 12px;
+}
+
+.create-server-tabs button {
+  height: 32px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-base);
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.create-server-tabs button.is-active {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  color: var(--text-primary);
+}
+
+.create-server-icon-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.create-server-icon-picker {
+  width: 68px;
+  height: 68px;
+  border-radius: 50%;
+  border: 2px dashed var(--border-strong);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  overflow: hidden;
+  font-size: 11px;
+  color: var(--text-muted);
+  text-align: center;
+  flex-shrink: 0;
+}
+
+.create-server-icon-picker img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.create-server-name-wrap {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.create-server-templates {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 8px;
+}
+
+.template-card {
+  padding: 10px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-base);
+  text-align: left;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  color: var(--text-primary);
+}
+
+.template-card span {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.template-card.is-selected {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 14%, var(--bg-base));
+}
+
+.admin-split-layout {
+  display: grid;
+  grid-template-columns: 200px minmax(0, 1fr);
+  gap: 14px;
+  align-items: start;
+}
+
+.admin-list-col {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 460px;
+  overflow-y: auto;
+  padding: 6px;
+  border-radius: var(--radius-md);
+  background: var(--bg-base);
+  border: 1px solid var(--border-subtle);
+}
+
+.admin-list-item {
+  padding: 7px 9px;
+  border-radius: 6px;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+  cursor: pointer;
+  color: var(--text-secondary);
+}
+
+.admin-list-item:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.admin-list-item.is-active {
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.admin-editor-col {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.admin-inline-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.perm-matrix {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  max-height: 300px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.perm-group-title {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-muted);
+  margin-bottom: 6px;
+}
+
+.perm-row-check {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 5px 0;
+  border-bottom: 1px solid var(--border-subtle);
+  cursor: pointer;
+}
+
+.perm-row-check strong {
+  display: block;
+  font-size: 12.5px;
+}
+
+.perm-row-check small {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.perm-overwrite-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.perm-ow-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12.5px;
+}
+
+.btn-danger-solid {
+  padding: 7px 13px;
+  border-radius: var(--radius-sm);
+  border: none;
+  background: var(--danger);
+  color: #ffffff;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.btn-danger-solid:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* ============================================================================
+ * Phase 5: Inline Translator & Multi-Message Bulk Selection Bar
+ * ========================================================================== */
+
+.msg-row-bulk-selected {
+  background: color-mix(in srgb, var(--accent) 16%, transparent) !important;
+  border-left: 3px solid var(--accent);
+}
+
+.msg-translation-box {
+  margin-top: 6px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  border-left: 3px solid var(--accent);
+  background: color-mix(in srgb, var(--bg-elevated) 85%, transparent);
+  font-size: 13px;
+}
+
+.msg-translation-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-muted);
+  margin-bottom: 3px;
+}
+
+.bulk-select-bar {
+  position: absolute;
+  bottom: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 40;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.52);
+  font-size: 12px;
+}
+
+/* ============================================================================
+ * Phase 6: Command Palette, Shortcut Cheat Sheet & Wrapped Stats Heatmap
+ * ========================================================================== */
+
+.palette-modal {
+  width: min(560px, calc(100vw - 32px));
+}
+
+.palette-input {
+  font-size: 14px;
+  height: 40px;
+}
+
+.palette-list {
+  margin-top: 8px;
+  max-height: 360px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.palette-row {
+  width: 100%;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-primary);
+  padding: 8px 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  cursor: pointer;
+  text-align: left;
+  font-size: 13px;
+}
+
+.palette-row.is-active {
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+}
+
+.palette-row-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.palette-kbd {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-base);
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.wrapped-modal {
+  width: min(680px, calc(100vw - 32px));
+  max-height: calc(100vh - 48px);
+  overflow-y: auto;
+}
+
+.wrapped-heatmap {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.wrapped-hm-row {
+  display: grid;
+  grid-template-columns: 34px repeat(24, minmax(0, 1fr));
+  gap: 3px;
+  align-items: center;
+}
+
+.wrapped-hm-day {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+}
+
+.wrapped-hm-cell {
+  height: 12px;
+  border-radius: 3px;
+  background: var(--accent);
+}

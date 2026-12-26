@@ -2,6 +2,8 @@ import {
   DragEvent,
   FormEvent,
   MouseEvent as ReactMouseEvent,
+  Suspense,
+  lazy,
   useCallback,
   useEffect,
   useMemo,
@@ -41,6 +43,7 @@ import {
   connectVoicemod,
   createChannelInvite,
   displayNameOf,
+  drainDueScheduledMessages,
   flushOfflineActions,
   formatDmTitle,
   formatError,
@@ -54,14 +57,18 @@ import {
   joinVoiceChannel,
   leaveGuild,
   leaveVoiceChannel,
+  listExternalPlugins,
   listOfflineActions,
   listSavedAccounts,
   loadClientSettings,
   loadProfileOverrides,
   loginWithToken,
   logout,
+  onDeepLink,
   onGatewayEvent,
+  onNotificationJump,
   onStreamPopoutClosed,
+  onTrayAction,
   onVoiceSpeaking,
   onVoiceStatus,
   openDm,
@@ -83,7 +90,10 @@ import {
   sendDesktopNotification,
   sendFriendRequest,
   sendMessage,
+  setCustomActivity,
   setDmMuted,
+  setMediaCacheLimit,
+  setTrayBehavior,
   setUserNote,
   setVoicePttActive,
   setVoiceSelfFlags,
@@ -94,27 +104,26 @@ import {
   stopGateway,
   stopNativeScreenCapture,
   switchAccount,
+  takePendingDeepLink,
   toggleFavoriteGif,
   updateGuildNickname,
   updateGuildSettings,
   updateOwnStatus,
+  updateTrayStatus,
   updateVoiceConfig,
   upsertBookmark,
 } from "../lib/api";
 import {
   ClientSettings,
   DEFAULT_SETTINGS,
+  THEME_PRESETS,
   UserVolumePref,
   applySettingsToDocument,
   isPluginOn,
   mergeClientSettings,
   resolveEffectiveUser,
 } from "../lib/settings";
-import {
-  BookmarksDrawer,
-  FastInboxDrawer,
-  InboxItem,
-} from "./BookmarksAndInbox";
+import type { InboxItem } from "./BookmarksAndInbox";
 import {
   CallStage,
   LocalMediaTile,
@@ -140,18 +149,75 @@ import {
   IconWifiOff,
 } from "./Icons";
 import { NitroJokePage } from "./NitroJokePage";
-import { CustomizeUserModal } from "./ProfileEditor";
 import { QuickSwitcher, SwitcherEntry } from "./QuickSwitcher";
+import { pluginRuntime } from "../plugins/sdk";
 import { GuildUnreadState, ServerRail } from "./ServerRail";
-import { SettingsModal, SettingsTabId } from "./SettingsModal";
+import type { SettingsTabId } from "./SettingsModal";
 import { Sidebar } from "./Sidebar";
-import { SoundboardDrawer } from "./SoundboardDrawer";
 import {
   UserContextMenu,
   UserContextMenuState,
   UserProfileModal,
 } from "./UserProfileModal";
-import { VisualEditOverlay } from "./VisualEditOverlay";
+
+// Lazy-loaded heavy overlays so initial app boot stays instantaneous.
+const SettingsModal = lazy(() =>
+  import("./SettingsModal").then((m) => ({ default: m.SettingsModal }))
+);
+const VisualEditOverlay = lazy(() =>
+  import("./VisualEditOverlay").then((m) => ({ default: m.VisualEditOverlay }))
+);
+const SoundboardDrawer = lazy(() =>
+  import("./SoundboardDrawer").then((m) => ({ default: m.SoundboardDrawer }))
+);
+const BookmarksDrawer = lazy(() =>
+  import("./BookmarksAndInbox").then((m) => ({ default: m.BookmarksDrawer }))
+);
+const FastInboxDrawer = lazy(() =>
+  import("./BookmarksAndInbox").then((m) => ({ default: m.FastInboxDrawer }))
+);
+const CustomizeUserModal = lazy(() =>
+  import("./ProfileEditor").then((m) => ({ default: m.CustomizeUserModal }))
+);
+const CreateServerModal = lazy(() =>
+  import("./CreateServerModal").then((m) => ({ default: m.CreateServerModal }))
+);
+const ServerSettingsModal = lazy(() =>
+  import("./ServerSettingsModal").then((m) => ({
+    default: m.ServerSettingsModal,
+  }))
+);
+const CreatePollModal = lazy(() =>
+  import("./CommunityModals").then((m) => ({ default: m.CreatePollModal }))
+);
+const ScheduledEventsModal = lazy(() =>
+  import("./CommunityModals").then((m) => ({
+    default: m.ScheduledEventsModal,
+  }))
+);
+const ScheduleMessageModal = lazy(() =>
+  import("./CommunityModals").then((m) => ({
+    default: m.ScheduleMessageModal,
+  }))
+);
+const ForumView = lazy(() =>
+  import("./ForumView").then((m) => ({ default: m.ForumView }))
+);
+const CommandPaletteModal = lazy(() =>
+  import("./PowerToolsModals").then((m) => ({
+    default: m.CommandPaletteModal,
+  }))
+);
+const ShortcutCheatSheetModal = lazy(() =>
+  import("./PowerToolsModals").then((m) => ({
+    default: m.ShortcutCheatSheetModal,
+  }))
+);
+const WrappedStatsModal = lazy(() =>
+  import("./PowerToolsModals").then((m) => ({
+    default: m.WrappedStatsModal,
+  }))
+);
 
 interface MainShellProps {
   user: DiscordUser;
@@ -289,6 +355,22 @@ export function MainShell({
     {}
   );
   const [settingsTab, setSettingsTab] = useState<SettingsTabId | null>(null);
+  const [createServerModal, setCreateServerModal] = useState<{
+    tab: "create" | "join";
+    inviteCode?: string;
+  } | null>(null);
+  const [serverSettingsGuildId, setServerSettingsGuildId] = useState<
+    string | null
+  >(null);
+  const [pollChannelId, setPollChannelId] = useState<string | null>(null);
+  const [eventsGuildId, setEventsGuildId] = useState<string | null>(null);
+  const [scheduleTarget, setScheduleTarget] = useState<{
+    channelId: string;
+    label: string;
+  } | null>(null);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [shortcutSheetOpen, setShortcutSheetOpen] = useState(false);
+  const [wrappedStatsOpen, setWrappedStatsOpen] = useState(false);
   const [visualEditMode, setVisualEditMode] = useState(false);
   const [customizeUserTarget, setCustomizeUserTarget] =
     useState<UserSummary | null>(null);
@@ -796,6 +878,94 @@ export function MainShell({
   const activeChannelIdRef = useRef<string | null>(null);
   activeChannelIdRef.current = activeChannelId;
 
+  // Phase 1: Sync configured Media Disk Cache limit on startup/change.
+  useEffect(() => {
+    void setMediaCacheLimit(settings.advanced.mediaCacheMaxMb).catch(() => {});
+  }, [settings.advanced.mediaCacheMaxMb]);
+
+  // Phase 4: Initialize window.DiscclientAPI & load enabled drop-in plugins safely.
+  useEffect(() => {
+    pluginRuntime.setToastHandler(showToast);
+    pluginRuntime.installGlobalApi();
+    void listExternalPlugins()
+      .then((list) => {
+        pluginRuntime.reloadAll(list, settings.externalPlugins);
+      })
+      .catch(() => {});
+  }, [settings.externalPlugins, showToast]);
+
+  // Phase 2: Sync Minimize/Close-to-Tray behavior to Rust DesktopState.
+  useEffect(() => {
+    void setTrayBehavior(
+      settings.advanced.minimizeToTray,
+      settings.advanced.closeToTray
+    ).catch(() => {});
+  }, [settings.advanced.minimizeToTray, settings.advanced.closeToTray]);
+
+  // Phase 2: Update System Tray tooltip badge whenever unread count or voice state changes.
+  useEffect(() => {
+    const unreadTotal = Object.values(readStates).reduce(
+      (sum, rs) => sum + (rs.mention_count ?? 0),
+      0
+    );
+    const inCall = Boolean(voiceDiag && voiceDiag.state !== "disconnected");
+    const muted = Boolean(voiceDiag?.self_mute);
+    void updateTrayStatus(unreadTotal, inCall, muted).catch(() => {});
+  }, [readStates, voiceDiag]);
+
+  // Phase 1: Auto Low-Power / Unfocused Mode (pauses animations & transitions when window loses focus).
+  useEffect(() => {
+    const enabled = settings.advanced.autoLowPowerOnBlur;
+    const applyLowPower = (unfocused: boolean) => {
+      document.documentElement.classList.toggle(
+        "app-low-power",
+        enabled && unfocused
+      );
+    };
+    if (!enabled) {
+      applyLowPower(false);
+      return;
+    }
+    const onBlur = () => applyLowPower(true);
+    const onFocus = () => applyLowPower(false);
+    const onVis = () => applyLowPower(document.hidden || !document.hasFocus());
+    window.addEventListener("blur", onBlur);
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVis);
+    onVis();
+    return () => {
+      window.removeEventListener("blur", onBlur);
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVis);
+      document.documentElement.classList.remove("app-low-power");
+    };
+  }, [settings.advanced.autoLowPowerOnBlur]);
+
+  // Phase 1: Smart Idle Tab Memory Management — keep active, split & 8 most recent channels hot in RAM
+  // while gently releasing older idle channels (SQLite re-hydrates them in <2ms on revisit).
+  const recentChannelOrderRef = useRef<string[]>([]);
+  useEffect(() => {
+    if (!activeChannelId) return;
+    recentChannelOrderRef.current = [
+      activeChannelId,
+      ...recentChannelOrderRef.current.filter((id) => id !== activeChannelId),
+    ].slice(0, 10);
+
+    setMessagesByChannel((prev) => {
+      const keys = Object.keys(prev);
+      if (keys.length <= 14) return prev;
+      const keep = new Set<string>(recentChannelOrderRef.current);
+      if (splitTarget) keep.add(splitTarget.channelId);
+      const next: Record<string, Message[]> = {};
+      let trimmed = false;
+      for (const k of keys) {
+        if (keep.has(k)) next[k] = prev[k];
+        else trimmed = true;
+      }
+      return trimmed ? next : prev;
+    });
+  }, [activeChannelId, splitTarget]);
+
   const guildsRef = useRef<GuildSummary[]>([]);
   guildsRef.current = guilds;
 
@@ -852,6 +1022,98 @@ export function MainShell({
   );
 
   // Global shortcuts: Ctrl+, (Settings), Shift+Esc (Mark All Read), Ctrl+K, Ctrl+T, Ctrl+W, Ctrl+Tab
+  // Phase 2: Click-to-Jump OS Notifications, System Tray Actions, and Deep Links.
+  useEffect(() => {
+    let unsubNotif: (() => void) | null = null;
+    let unsubTray: (() => void) | null = null;
+    let unsubLink: (() => void) | null = null;
+
+    const handleDeepTarget = (target: {
+      kind: string;
+      guild_id?: string | null;
+      channel_id?: string;
+      code?: string;
+    }) => {
+      if (target.kind === "channel" && target.channel_id) {
+        if (target.guild_id) {
+          navigateView(
+            {
+              kind: "guild",
+              guildId: target.guild_id,
+              channelId: target.channel_id,
+            },
+            false
+          );
+        } else {
+          navigateView({ kind: "dm", channelId: target.channel_id }, false);
+        }
+        showToast("Jumped via deep link");
+      } else if (target.kind === "invite" && target.code) {
+        setCreateServerModal({ tab: "join", inviteCode: target.code });
+      }
+    };
+
+    void onNotificationJump((ev) => {
+      if (!ev.channel_id) return;
+      if (ev.guild_id) {
+        navigateView(
+          { kind: "guild", guildId: ev.guild_id, channelId: ev.channel_id },
+          false
+        );
+      } else {
+        navigateView({ kind: "dm", channelId: ev.channel_id }, false);
+      }
+    })
+      .then((fn) => {
+        unsubNotif = fn;
+      })
+      .catch(() => {});
+
+    void onTrayAction((ev) => {
+      if (ev.action === "status" && ev.value) {
+        setOwnStatus(ev.value);
+        void updateOwnStatus({
+          status: ev.value,
+          customText: ownCustomStatus || null,
+        }).catch(() => {});
+        showToast(`Status set to ${ev.value}`);
+      } else if (ev.action === "toggle_mute") {
+        void setVoiceSelfFlags({
+          selfMute: !(voiceDiag?.self_mute ?? false),
+          selfDeaf: voiceDiag?.self_deaf ?? false,
+        }).catch(() => {});
+      } else if (ev.action === "toggle_deafen") {
+        const nextDeaf = !(voiceDiag?.self_deaf ?? false);
+        void setVoiceSelfFlags({
+          selfMute: nextDeaf ? true : (voiceDiag?.self_mute ?? false),
+          selfDeaf: nextDeaf,
+        }).catch(() => {});
+      }
+    })
+      .then((fn) => {
+        unsubTray = fn;
+      })
+      .catch(() => {});
+
+    void onDeepLink((target) => handleDeepTarget(target))
+      .then((fn) => {
+        unsubLink = fn;
+      })
+      .catch(() => {});
+
+    void takePendingDeepLink()
+      .then((pending) => {
+        if (pending) handleDeepTarget(pending);
+      })
+      .catch(() => {});
+
+    return () => {
+      unsubNotif?.();
+      unsubTray?.();
+      unsubLink?.();
+    };
+  }, [navigateView, ownCustomStatus, showToast, voiceDiag]);
+
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
       const mod = e.ctrlKey || e.metaKey;
@@ -868,6 +1130,43 @@ export function MainShell({
         e.preventDefault();
         setSettingsTab(null);
         setVisualEditMode((prev) => !prev);
+        return;
+      }
+
+      if (mod && e.shiftKey && e.key.toLowerCase() === "p") {
+        e.preventDefault();
+        setCommandPaletteOpen((prev) => !prev);
+        return;
+      }
+
+      if (mod && !e.shiftKey && e.key === "/") {
+        e.preventDefault();
+        setShortcutSheetOpen((prev) => !prev);
+        return;
+      }
+
+      if (mod && e.shiftKey && e.key.toLowerCase() === "m") {
+        e.preventDefault();
+        if (voiceDiag && voiceDiag.state !== "disconnected") {
+          void setVoiceSelfFlags({
+            selfMute: !voiceDiag.self_mute,
+            selfDeaf: voiceDiag.self_deaf,
+          }).catch(() => {});
+          showToast(voiceDiag.self_mute ? "Unmuted" : "Muted");
+        }
+        return;
+      }
+
+      if (mod && e.shiftKey && e.key.toLowerCase() === "d") {
+        e.preventDefault();
+        if (voiceDiag && voiceDiag.state !== "disconnected") {
+          const nextDeaf = !voiceDiag.self_deaf;
+          void setVoiceSelfFlags({
+            selfMute: nextDeaf ? true : voiceDiag.self_mute,
+            selfDeaf: nextDeaf,
+          }).catch(() => {});
+          showToast(nextDeaf ? "Deafened" : "Undeafened");
+        }
         return;
       }
 
@@ -1188,9 +1487,11 @@ export function MainShell({
                     (message.attachments.length > 0
                       ? `Sent ${message.attachments[0].filename}`
                       : "Sent a message");
-                  void sendDesktopNotification(notifTitle, notifBody).catch(
-                    () => {}
-                  );
+                  void sendDesktopNotification(notifTitle, notifBody, {
+                    channelId: message.channel_id,
+                    guildId: message.guild_id ?? null,
+                    messageId: message.id,
+                  }).catch(() => {});
                 }
               }
             }
@@ -1278,6 +1579,26 @@ export function MainShell({
       };
     });
   }, []);
+
+  // Phase 5: Local Scheduled Messages background dispatcher (checks SQLite every 5s).
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      void drainDueScheduledMessages()
+        .then(async (due) => {
+          for (const item of due) {
+            try {
+              const sent = await sendMessage(item.channel_id, item.content, null);
+              upsertMessage(sent, false);
+              showToast(`Sent scheduled message to ${item.channel_label}`);
+            } catch {
+              // ignore network failures on individual scheduled sends
+            }
+          }
+        })
+        .catch(() => {});
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [showToast, upsertMessage]);
 
   const handleDismissDeletedMessage = useCallback(
     (channelId: string, messageId: string) => {
@@ -3252,6 +3573,8 @@ export function MainShell({
           onMarkGuildRead={handleMarkGuildRead}
           onMarkFolderRead={handleMarkFolderRead}
           onMuteFolder={handleMuteFolder}
+          onOpenCreateServer={() => setCreateServerModal({ tab: "create" })}
+          onOpenServerSettings={(gid) => setServerSettingsGuildId(gid)}
           onNotify={showToast}
         />
       )}
@@ -3796,6 +4119,26 @@ export function MainShell({
                   onDismissDeletedMessage={handleDismissDeletedMessage}
                   onNotify={showToast}
                 />
+              ) : activeGuildChannel && activeGuildChannel.kind === 15 && selectedGuild ? (
+                <Suspense fallback={null}>
+                  <ForumView
+                    guildId={selectedGuild.id}
+                    channelId={activeGuildChannel.id}
+                    channelName={activeGuildChannel.name}
+                    topic={activeGuildChannel.topic}
+                    onOpenThread={(threadId) =>
+                      navigateView(
+                        {
+                          kind: "guild",
+                          guildId: selectedGuild.id,
+                          channelId: threadId,
+                        },
+                        false
+                      )
+                    }
+                    onNotify={showToast}
+                  />
+                </Suspense>
               ) : activeGuildChannel ? (
                 <ChatView
                   channelId={activeGuildChannel.id}
@@ -4289,105 +4632,354 @@ export function MainShell({
         </div>
       )}
 
-      {/* Full-Screen Discord-Style Settings Menu */}
-      {settingsTab && (
-        <SettingsModal
-          initialTab={settingsTab}
-          currentUser={user}
-          ownStatus={ownStatus}
-          ownCustomStatus={ownCustomStatus}
-          settings={settings}
-          profileOverrides={profileOverrides}
-          onChangeSettings={setSettings}
-          onSyncUserUpdated={handleSyncUserUpdated}
-          onStatusUpdated={(st, custom) => {
-            setOwnStatus(st);
-            setOwnCustomStatus(custom);
-          }}
-          onSaveProfileOverride={handleSaveProfileOverride}
-          onResetProfileOverride={handleResetProfileOverride}
-          onLogout={handleLogout}
-          onOpenVisualEditor={() => {
-            setSettingsTab(null);
-            setVisualEditMode(true);
-            showToast("Entered Live Visual Edit Mode");
-          }}
-          onNotify={showToast}
-          onClose={() => setSettingsTab(null)}
-        />
-      )}
+      {/* Full-Screen Discord-Style Settings Menu (Lazy-Loaded) */}
+      <Suspense fallback={null}>
+        {settingsTab && (
+          <SettingsModal
+            initialTab={settingsTab}
+            currentUser={user}
+            ownStatus={ownStatus}
+            ownCustomStatus={ownCustomStatus}
+            settings={settings}
+            profileOverrides={profileOverrides}
+            onChangeSettings={setSettings}
+            onSyncUserUpdated={handleSyncUserUpdated}
+            onStatusUpdated={(st, custom) => {
+              setOwnStatus(st);
+              setOwnCustomStatus(custom);
+            }}
+            onSaveProfileOverride={handleSaveProfileOverride}
+            onResetProfileOverride={handleResetProfileOverride}
+            onLogout={handleLogout}
+            onOpenVisualEditor={() => {
+              setSettingsTab(null);
+              setVisualEditMode(true);
+              showToast("Entered Live Visual Edit Mode");
+            }}
+            onNotify={showToast}
+            onClose={() => setSettingsTab(null)}
+          />
+        )}
 
-      {/* Live Visual Edit Mode Overlay (directly on top of the real client) */}
-      {visualEditMode && (
-        <VisualEditOverlay
-          settings={settings}
-          onChangeSettings={setSettings}
-          onSaveAndExit={(latest) => {
-            setVisualEditMode(false);
-            void saveClientSettings(latest)
-              .then(() => showToast("Saved visual layout & theme"))
-              .catch((err) => showToast(formatError(err)));
-          }}
-          onNotify={showToast}
-        />
-      )}
+        {/* Live Visual Edit Mode Overlay (directly on top of the real client) */}
+        {visualEditMode && (
+          <VisualEditOverlay
+            settings={settings}
+            onChangeSettings={setSettings}
+            onSaveAndExit={(latest) => {
+              setVisualEditMode(false);
+              void saveClientSettings(latest)
+                .then(() => showToast("Saved visual layout & theme"))
+                .catch((err) => showToast(formatError(err)));
+            }}
+            onNotify={showToast}
+          />
+        )}
 
-      {/* Layer C: Customize Any User Locally (Client-Side Only) */}
-      {customizeUserTarget && (
-        <CustomizeUserModal
-          user={customizeUserTarget}
-          existing={profileOverrides[customizeUserTarget.id] ?? null}
-          onSave={handleSaveProfileOverride}
-          onReset={handleResetProfileOverride}
-          onClose={() => setCustomizeUserTarget(null)}
-        />
-      )}
+        {/* Layer C: Customize Any User Locally (Client-Side Only) */}
+        {customizeUserTarget && (
+          <CustomizeUserModal
+            user={customizeUserTarget}
+            existing={profileOverrides[customizeUserTarget.id] ?? null}
+            onSave={handleSaveProfileOverride}
+            onReset={handleResetProfileOverride}
+            onClose={() => setCustomizeUserTarget(null)}
+          />
+        )}
 
-      {/* Bookmarks Drawer (Ctrl+B) */}
-      {bookmarksOpen && (
-        <BookmarksDrawer
-          onJumpToBookmark={handleJumpToBookmark}
-          onClose={() => setBookmarksOpen(false)}
-          onNotify={showToast}
-        />
-      )}
+        {/* Bookmarks Drawer (Ctrl+B) */}
+        {bookmarksOpen && (
+          <BookmarksDrawer
+            onJumpToBookmark={handleJumpToBookmark}
+            onClose={() => setBookmarksOpen(false)}
+            onNotify={showToast}
+          />
+        )}
 
-      {/* Unified Fast Inbox Drawer (Ctrl+I) */}
-      {inboxOpen && (
-        <FastInboxDrawer
-          items={inboxItems}
-          onOpenChannel={(chId, gId) => {
-            if (gId) {
-              navigateView({ kind: "guild", guildId: gId, channelId: chId }, false);
-            } else {
-              navigateView({ kind: "dm", channelId: chId }, false);
+        {/* Unified Fast Inbox Drawer (Ctrl+I) */}
+        {inboxOpen && (
+          <FastInboxDrawer
+            items={inboxItems}
+            onOpenChannel={(chId, gId) => {
+              if (gId) {
+                navigateView({ kind: "guild", guildId: gId, channelId: chId }, false);
+              } else {
+                navigateView({ kind: "dm", channelId: chId }, false);
+              }
+            }}
+            onMarkRead={(chId, msgId) => markChannelRead(chId, msgId)}
+            onQuickReplySent={(msg) => upsertMessage(msg, false)}
+            onClose={() => setInboxOpen(false)}
+            onNotify={showToast}
+          />
+        )}
+
+        {/* Create / Join Server Modal (Phase 3) */}
+        {createServerModal && (
+          <CreateServerModal
+            initialTab={createServerModal.tab}
+            initialInviteCode={createServerModal.inviteCode}
+            onSuccess={(msg) => showToast(msg)}
+            onClose={() => setCreateServerModal(null)}
+          />
+        )}
+
+        {/* Full Server Settings Modal (Phase 3) */}
+        {serverSettingsGuildId &&
+          (() => {
+            const targetGuild = guilds.find(
+              (g) => g.id === serverSettingsGuildId
+            );
+            if (!targetGuild) return null;
+            return (
+              <ServerSettingsModal
+                guild={targetGuild}
+                currentUserId={user.id}
+                onGuildDeleted={(gid) => {
+                  setGuilds((prev) => prev.filter((g) => g.id !== gid));
+                  setServerSettingsGuildId(null);
+                  showToast("Server deleted");
+                }}
+                onRefreshGuildChannels={(gid) => {
+                  void getGuildChannels(gid)
+                    .then((channels) =>
+                      setGuilds((prev) =>
+                        prev.map((g) => (g.id === gid ? { ...g, channels } : g))
+                      )
+                    )
+                    .catch(() => {});
+                }}
+                onNotify={showToast}
+                onClose={() => setServerSettingsGuildId(null)}
+              />
+            );
+          })()}
+
+        {/* Phase 5: Poll, Scheduled Events & Local Scheduled Messages Modals */}
+        {pollChannelId && (
+          <CreatePollModal
+            channelId={pollChannelId}
+            onCreated={() => showToast("Poll posted!")}
+            onClose={() => setPollChannelId(null)}
+          />
+        )}
+
+        {eventsGuildId &&
+          (() => {
+            const eg = guilds.find((g) => g.id === eventsGuildId);
+            if (!eg) return null;
+            return (
+              <ScheduledEventsModal
+                guildId={eg.id}
+                guildName={eg.name}
+                onNotify={showToast}
+                onClose={() => setEventsGuildId(null)}
+              />
+            );
+          })()}
+
+        {scheduleTarget && (
+          <ScheduleMessageModal
+            channelId={scheduleTarget.channelId}
+            channelLabel={scheduleTarget.label}
+            initialText={draftsByChannel[scheduleTarget.channelId] ?? ""}
+            onNotify={showToast}
+            onClose={() => setScheduleTarget(null)}
+          />
+        )}
+
+        {/* Phase 6: Global Command Palette (Ctrl+Shift+P), Shortcut Cheat Sheet (Ctrl+/) & Wrapped Stats */}
+        {commandPaletteOpen && (
+          <CommandPaletteModal
+            commands={[
+              {
+                id: "settings",
+                label: "Open Settings",
+                category: "App",
+                shortcut: "Ctrl+,",
+                run: () => setSettingsTab("account"),
+              },
+              {
+                id: "visual-edit",
+                label: "Toggle Live Visual Edit Mode",
+                category: "Theme",
+                shortcut: "Ctrl+Shift+E",
+                run: () => setVisualEditMode((v) => !v),
+              },
+              {
+                id: "wrapped-stats",
+                label: "Open Discclient Stats / Wrapped & Chat Exporter",
+                category: "Data",
+                run: () => setWrappedStatsOpen(true),
+              },
+              {
+                id: "shortcuts",
+                label: "Open Keyboard Shortcut Cheat Sheet",
+                category: "Help",
+                shortcut: "Ctrl+/",
+                run: () => setShortcutSheetOpen(true),
+              },
+              {
+                id: "split-view",
+                label: "Toggle Split-View Chat",
+                category: "Layout",
+                run: () => handleToggleSplitView(),
+              },
+              {
+                id: "bookmarks",
+                label: "Open Local Bookmarks",
+                category: "Chat",
+                shortcut: "Ctrl+B",
+                run: () => setBookmarksOpen(true),
+              },
+              {
+                id: "inbox",
+                label: "Open Unified Fast Inbox",
+                category: "Chat",
+                shortcut: "Ctrl+I",
+                run: () => setInboxOpen(true),
+              },
+              {
+                id: "create-server",
+                label: "Create or Join a Server",
+                category: "Server",
+                run: () => setCreateServerModal({ tab: "create" }),
+              },
+              ...(selectedGuild
+                ? [
+                    {
+                      id: "server-settings",
+                      label: `Open Server Settings (${selectedGuild.name})`,
+                      category: "Server",
+                      run: () => setServerSettingsGuildId(selectedGuild.id),
+                    },
+                    {
+                      id: "server-events",
+                      label: `View Scheduled Events (${selectedGuild.name})`,
+                      category: "Server",
+                      run: () => setEventsGuildId(selectedGuild.id),
+                    },
+                  ]
+                : []),
+              ...(activeChannelId
+                ? [
+                    {
+                      id: "create-poll",
+                      label: "Create Poll in Current Channel",
+                      category: "Chat",
+                      run: () => setPollChannelId(activeChannelId),
+                    },
+                    {
+                      id: "schedule-msg",
+                      label: "Schedule Message in Current Channel",
+                      category: "Chat",
+                      run: () =>
+                        setScheduleTarget({
+                          channelId: activeChannelId,
+                          label:
+                            activeGuildChannel?.name
+                              ? `#${activeGuildChannel.name}`
+                              : activeDmCustomTitle || "DM",
+                        }),
+                    },
+                  ]
+                : []),
+              {
+                id: "set-activity",
+                label: "Set Custom Rich Presence Activity (Playing / Watching / Listening)",
+                category: "Presence",
+                run: () => {
+                  const text = window.prompt(
+                    "Set custom activity text (leave empty to clear):",
+                    "Discclient v0.5"
+                  );
+                  if (text !== null) {
+                    void setCustomActivity({
+                      status: ownStatus,
+                      activityType: 0,
+                      activityName: text.trim(),
+                    })
+                      .then(() =>
+                        showToast(
+                          text.trim()
+                            ? `Activity set: Playing ${text.trim()}`
+                            : "Cleared custom activity"
+                        )
+                      )
+                      .catch((e) => showToast(formatError(e)));
+                  }
+                },
+              },
+              {
+                id: "reload-plugins",
+                label: "Reload All Drop-In Plugins",
+                category: "Plugins",
+                run: () => {
+                  void listExternalPlugins()
+                    .then((list) => {
+                      pluginRuntime.reloadAll(list, settings.externalPlugins);
+                      showToast(`Reloaded ${list.length} external plugin(s)`);
+                    })
+                    .catch((e) => showToast(formatError(e)));
+                },
+              },
+              ...THEME_PRESETS.map((preset) => ({
+                id: `theme-${preset.id}`,
+                label: `Switch Theme: ${preset.name}`,
+                category: "Theme",
+                run: () => {
+                  setSettings((prev) => ({
+                    ...prev,
+                    theme: {
+                      ...prev.theme,
+                      presetId: preset.id,
+                      colors: { ...preset.colors },
+                    },
+                  }));
+                  showToast(`Switched theme to ${preset.name}`);
+                },
+              })),
+            ]}
+            onClose={() => setCommandPaletteOpen(false)}
+          />
+        )}
+
+        {shortcutSheetOpen && (
+          <ShortcutCheatSheetModal onClose={() => setShortcutSheetOpen(false)} />
+        )}
+
+        {wrappedStatsOpen && (
+          <WrappedStatsModal
+            activeChannelId={activeChannelId}
+            activeChannelTitle={
+              activeGuildChannel?.name ?? activeDmCustomTitle ?? "chat"
             }
-          }}
-          onMarkRead={(chId, msgId) => markChannelRead(chId, msgId)}
-          onQuickReplySent={(msg) => upsertMessage(msg, false)}
-          onClose={() => setInboxOpen(false)}
-          onNotify={showToast}
-        />
-      )}
+            onNotify={showToast}
+            onClose={() => setWrappedStatsOpen(false)}
+          />
+        )}
 
-      {/* Soundboard & Voicemod Drawer */}
-      <SoundboardDrawer
-        open={soundboardOpen}
-        onClose={() => setSoundboardOpen(false)}
-        activeGuildId={voiceDiag?.guild_id ?? selectedGuildId}
-        voiceChannelId={voiceDiag?.channel_id ?? null}
-        voicePrefs={settings.voiceVideo}
-        onUpdateVoicePrefs={(patch) =>
-          setSettings((prev) => ({
-            ...prev,
-            voiceVideo: { ...prev.voiceVideo, ...patch },
-          }))
-        }
-        onOpenVoiceSettings={() => {
-          setSoundboardOpen(false);
-          setSettingsTab("voice");
-        }}
-      />
+        {/* Soundboard & Voicemod Drawer (only mount when opened to keep boot instant) */}
+        {soundboardOpen && (
+          <SoundboardDrawer
+            open={soundboardOpen}
+            onClose={() => setSoundboardOpen(false)}
+            activeGuildId={voiceDiag?.guild_id ?? selectedGuildId}
+            voiceChannelId={voiceDiag?.channel_id ?? null}
+            voicePrefs={settings.voiceVideo}
+            onUpdateVoicePrefs={(patch) =>
+              setSettings((prev) => ({
+                ...prev,
+                voiceVideo: { ...prev.voiceVideo, ...patch },
+              }))
+            }
+            onOpenVoiceSettings={() => {
+              setSoundboardOpen(false);
+              setSettingsTab("voice");
+            }}
+          />
+        )}
+      </Suspense>
 
       {/* Floating Mini Call Pill (when navigating chats during an active call) */}
       {!showCallStage &&

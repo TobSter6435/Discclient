@@ -49,6 +49,7 @@ import {
   sendSticker,
   sendVoiceMessage,
   toggleReaction,
+  translateMessageText,
 } from "../lib/api";
 import {
   IconArrowDown,
@@ -142,6 +143,10 @@ interface ChatViewProps {
   onOfflineActionQueued?: () => void;
   onDismissDeletedMessage?: (channelId: string, messageId: string) => void;
   onNotify?: (msg: string) => void;
+  translatedText?: string | null;
+  onDismissTranslation?: (messageId: string) => void;
+  isBulkSelected?: boolean;
+  onToggleBulkSelect?: (messageId: string) => void;
 }
 
 const GROUP_WINDOW_MS = 7 * 60 * 1000;
@@ -1607,6 +1612,10 @@ interface MessageRowProps {
   onCancelQueuedAction?: (actionId: number, channelId: string, tempId: string) => void;
   onDismissDeletedMessage?: (channelId: string, messageId: string) => void;
   onNotify?: (msg: string) => void;
+  translatedText?: string | null;
+  onDismissTranslation?: (messageId: string) => void;
+  isBulkSelected?: boolean;
+  onToggleBulkSelect?: (messageId: string) => void;
 }
 
 const MessageRow = memo(function MessageRow({
@@ -1645,6 +1654,10 @@ const MessageRow = memo(function MessageRow({
   onCancelQueuedAction,
   onDismissDeletedMessage,
   onNotify,
+  translatedText,
+  onDismissTranslation,
+  isBulkSelected = false,
+  onToggleBulkSelect,
 }: MessageRowProps) {
   const [historyOpen, setHistoryOpen] = useState(false);
   const [noiseRevealed, setNoiseRevealed] = useState(false);
@@ -1819,6 +1832,7 @@ const MessageRow = memo(function MessageRow({
     isKeywordHighlighted ? "msg-row-keyword" : "",
     isHighlighted ? "msg-row-highlight" : "",
     isDeletedLocally ? "msg-row-deleted" : "",
+    isBulkSelected ? "msg-row-bulk-selected" : "",
     !declutter.showAvatars ? "msg-row-no-avatar" : "",
   ]
     .filter(Boolean)
@@ -1828,6 +1842,12 @@ const MessageRow = memo(function MessageRow({
     <article
       className={rowClass}
       data-message-id={msg.id}
+      onClick={(e) => {
+        if (e.shiftKey && onToggleBulkSelect) {
+          e.preventDefault();
+          onToggleBulkSelect(msg.id);
+        }
+      }}
       onDoubleClick={(e) => {
         if (!doubleClickOn || isEditing || msg.pending || msg.queuedOffline) return;
         const target = e.target as HTMLElement;
@@ -2374,6 +2394,25 @@ const MessageRow = memo(function MessageRow({
                 </div>
               )}
 
+              {translatedText && (
+                <div className="msg-translation-box">
+                  <div className="msg-translation-head">
+                    <span>Translated</span>
+                    {onDismissTranslation && (
+                      <button
+                        type="button"
+                        className="msg-deleted-dismiss"
+                        onClick={() => onDismissTranslation(msg.id)}
+                        aria-label="Hide translation"
+                      >
+                        <IconClose size={10} />
+                      </button>
+                    )}
+                  </div>
+                  <div className="msg-translation-text">{translatedText}</div>
+                </div>
+              )}
+
               {components.length > 0 && (
                 <div className="msg-components">
                   {components.map((row, rIdx) => (
@@ -2669,6 +2708,53 @@ export function ChatView({
   const [editDraft, setEditDraft] = useState("");
   const [editBusy, setEditBusy] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [translations, setTranslations] = useState<Record<string, string>>({});
+  const [selectedMsgIds, setSelectedMsgIds] = useState<Set<string>>(
+    () => new Set()
+  );
+
+  const toggleBulkSelect = useCallback((id: string) => {
+    setSelectedMsgIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }, []);
+
+  const handleBulkCopyTranscript = useCallback(() => {
+    const picked = messages.filter((m) => selectedMsgIds.has(m.id));
+    if (picked.length === 0) return;
+    const transcript = picked
+      .map(
+        (m) =>
+          `[${new Date(m.timestamp).toLocaleString()}] ${displayNameOf(m.author)}: ${m.content}`
+      )
+      .join("\n");
+    void navigator.clipboard?.writeText(transcript);
+    onNotify?.(`Copied transcript (${picked.length} messages)`);
+    setSelectedMsgIds(new Set());
+  }, [messages, onNotify, selectedMsgIds]);
+
+  const handleBulkDeleteOwn = useCallback(async () => {
+    const own = messages.filter(
+      (m) => selectedMsgIds.has(m.id) && m.author.id === currentUser.id
+    );
+    if (own.length === 0) {
+      onNotify?.("No own messages selected to delete");
+      return;
+    }
+    for (const m of own) {
+      try {
+        await deleteMessage(m.channel_id, m.id);
+        onRemoveMessage(m.channel_id, m.id);
+      } catch {
+        // continue
+      }
+    }
+    setSelectedMsgIds(new Set());
+    onNotify?.(`Deleted ${own.length} message(s)`);
+  }, [currentUser.id, messages, onNotify, onRemoveMessage, selectedMsgIds]);
 
   // Message search drawer
   const [searchOpen, setSearchOpen] = useState(false);
@@ -3973,6 +4059,16 @@ export function ChatView({
                         onCancelQueuedAction={onCancelQueuedAction}
                         onDismissDeletedMessage={onDismissDeletedMessage}
                         onNotify={onNotify}
+                        translatedText={translations[msg.id] ?? null}
+                        onDismissTranslation={(id) =>
+                          setTranslations((prev) => {
+                            const next = { ...prev };
+                            delete next[id];
+                            return next;
+                          })
+                        }
+                        isBulkSelected={selectedMsgIds.has(msg.id)}
+                        onToggleBulkSelect={toggleBulkSelect}
                       />
                     );
                   })}
@@ -3996,6 +4092,33 @@ export function ChatView({
                 <IconArrowDown size={13} />
                 <span>Jump to Present</span>
               </button>
+            )}
+
+            {selectedMsgIds.size > 0 && (
+              <div className="bulk-select-bar" role="toolbar">
+                <strong>{selectedMsgIds.size} selected</strong>
+                <button
+                  type="button"
+                  className="btn-subtle btn-compact"
+                  onClick={handleBulkCopyTranscript}
+                >
+                  Copy Transcript
+                </button>
+                <button
+                  type="button"
+                  className="btn-subtle btn-compact"
+                  onClick={() => void handleBulkDeleteOwn()}
+                >
+                  Delete Own
+                </button>
+                <button
+                  type="button"
+                  className="btn-subtle btn-compact"
+                  onClick={() => setSelectedMsgIds(new Set())}
+                >
+                  Cancel
+                </button>
+              </div>
             )}
           </div>
 
@@ -4081,19 +4204,51 @@ export function ChatView({
             </button>
           )}
           {msgMenu.msg.content && (
-            <button
-              type="button"
-              role="menuitem"
-              className="ctx-item"
-              onClick={() => {
-                void navigator.clipboard?.writeText(msgMenu.msg.content);
-                onNotify?.("Copied message text");
-                setMsgMenu(null);
-              }}
-            >
-              Copy Text
-            </button>
+            <>
+              <button
+                type="button"
+                role="menuitem"
+                className="ctx-item"
+                onClick={() => {
+                  const m = msgMenu.msg;
+                  setMsgMenu(null);
+                  const lang = navigator.language?.slice(0, 2) || "en";
+                  void translateMessageText(m.content, lang)
+                    .then((res) =>
+                      setTranslations((prev) => ({ ...prev, [m.id]: res }))
+                    )
+                    .catch((e) => onNotify?.(formatError(e)));
+                }}
+              >
+                Translate Message
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="ctx-item"
+                onClick={() => {
+                  void navigator.clipboard?.writeText(msgMenu.msg.content);
+                  onNotify?.("Copied message text");
+                  setMsgMenu(null);
+                }}
+              >
+                Copy Text
+              </button>
+            </>
           )}
+          <button
+            type="button"
+            role="menuitem"
+            className="ctx-item"
+            onClick={() => {
+              toggleBulkSelect(msgMenu.msg.id);
+              setMsgMenu(null);
+            }}
+          >
+            {selectedMsgIds.has(msgMenu.msg.id)
+              ? "Unselect Message"
+              : "Select Message (Bulk)"}
+          </button>
           <button
             type="button"
             role="menuitem"

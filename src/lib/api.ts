@@ -119,17 +119,25 @@ export interface CustomEmoji {
   url: string;
 }
 
+export interface PermissionOverwrite {
+  id: string;
+  kind: number;
+  allow: string;
+  deny: string;
+}
+
 export interface ChannelSummary {
   id: string;
   guild_id: string | null;
   name: string;
-  /** 0 = text, 4 = category, 5 = announcement */
+  /** 0 = text, 2 = voice, 4 = category, 5 = announcement, 15 = forum */
   kind: number;
   parent_id: string | null;
   position: number;
   topic: string | null;
   can_view: boolean;
   last_message_id?: string | null;
+  permission_overwrites?: PermissionOverwrite[];
 }
 
 export interface GuildRole {
@@ -138,6 +146,7 @@ export interface GuildRole {
   color: number;
   position: number;
   mentionable: boolean;
+  permissions?: string;
 }
 
 export interface GuildSticker {
@@ -162,6 +171,9 @@ export interface GuildSummary {
   id: string;
   name: string;
   icon_url: string | null;
+  owner_id?: string | null;
+  my_role_ids?: string[];
+  everyone_permissions?: string | null;
   channels: ChannelSummary[];
   emojis: CustomEmoji[];
   roles: GuildRole[];
@@ -1197,9 +1209,20 @@ export function saveGuildFolders(folders: GuildFolder[]): Promise<void> {
 
 export function sendDesktopNotification(
   title: string,
-  body: string
+  body: string,
+  opts?: {
+    channelId?: string | null;
+    guildId?: string | null;
+    messageId?: string | null;
+  }
 ): Promise<void> {
-  return invoke<void>("send_desktop_notification", { title, body });
+  return invoke<void>("send_desktop_notification", {
+    title,
+    body,
+    channelId: opts?.channelId ?? null,
+    guildId: opts?.guildId ?? null,
+    messageId: opts?.messageId ?? null,
+  });
 }
 
 // --- v0.2.0: Settings, Local Profile Overrides, Account Profile Sync, Devices & Connections ---
@@ -1674,6 +1697,596 @@ export function voicemodToggleFeature(
 
 export function voicemodRefreshCatalog(): Promise<void> {
   return invoke<void>("voicemod_refresh_catalog");
+}
+
+// --- Phase 1: Rust LRU Media Disk Cache ---
+
+export interface MediaCacheStats {
+  file_count: number;
+  total_bytes: number;
+  max_bytes: number;
+  cache_dir: string;
+}
+
+export interface CachedMediaResult {
+  local_path: string;
+  data_url: string;
+  size_bytes: number;
+  cache_hit: boolean;
+}
+
+export function getMediaCacheStats(): Promise<MediaCacheStats> {
+  return invoke<MediaCacheStats>("get_media_cache_stats");
+}
+
+export function setMediaCacheLimit(limitMb: number): Promise<MediaCacheStats> {
+  return invoke<MediaCacheStats>("set_media_cache_limit", { limitMb });
+}
+
+export function clearMediaCache(): Promise<MediaCacheStats> {
+  return invoke<MediaCacheStats>("clear_media_cache");
+}
+
+export function fetchCachedMedia(url: string): Promise<CachedMediaResult> {
+  return invoke<CachedMediaResult>("fetch_cached_media", { url });
+}
+
+// --- Phase 2: Native OS & Desktop Integration ---
+
+export interface NotificationJumpEvent {
+  channel_id: string | null;
+  guild_id: string | null;
+  message_id: string | null;
+}
+
+export interface TrayActionEvent {
+  action: string;
+  value: string | null;
+}
+
+export type DeepLinkTarget =
+  | {
+      kind: "channel";
+      guild_id: string | null;
+      channel_id: string;
+      message_id: string | null;
+    }
+  | {
+      kind: "invite";
+      code: string;
+    };
+
+export function setTrayBehavior(
+  minimizeToTray: boolean,
+  closeToTray: boolean
+): Promise<void> {
+  return invoke<void>("set_tray_behavior", { minimizeToTray, closeToTray });
+}
+
+export function updateTrayStatus(
+  unreadMentions: number,
+  inCall: boolean,
+  muted: boolean
+): Promise<void> {
+  return invoke<void>("update_tray_status", { unreadMentions, inCall, muted });
+}
+
+export function takePendingDeepLink(): Promise<DeepLinkTarget | null> {
+  return invoke<DeepLinkTarget | null>("take_pending_deep_link");
+}
+
+export function openDeepLink(uri: string): Promise<DeepLinkTarget | null> {
+  return invoke<DeepLinkTarget | null>("open_deep_link", { uri });
+}
+
+export function onNotificationJump(
+  cb: (ev: NotificationJumpEvent) => void
+): Promise<UnlistenFn> {
+  return listen<NotificationJumpEvent>("notification-jump", (e) => cb(e.payload));
+}
+
+export function onTrayAction(
+  cb: (ev: TrayActionEvent) => void
+): Promise<UnlistenFn> {
+  return listen<TrayActionEvent>("tray-action", (e) => cb(e.payload));
+}
+
+export function onDeepLink(
+  cb: (target: DeepLinkTarget) => void
+): Promise<UnlistenFn> {
+  return listen<DeepLinkTarget>("deep-link", (e) => cb(e.payload));
+}
+
+// --- Phase 3: Server Creation, Admin & Voice Moderation ---
+
+export interface AdminRole {
+  id: string;
+  name: string;
+  color: number;
+  hoist: boolean;
+  mentionable: boolean;
+  position: number;
+  permissions: string;
+  managed: boolean;
+}
+
+export interface GuildBanEntry {
+  user_id: string;
+  username: string;
+  global_name: string | null;
+  avatar_url: string;
+  reason: string | null;
+}
+
+export interface AuditLogEntry {
+  id: string;
+  action_type: number;
+  user_id: string | null;
+  user_name: string | null;
+  target_id: string | null;
+  reason: string | null;
+  changes_summary: string;
+}
+
+export interface GuildInviteEntry {
+  code: string;
+  channel_id: string;
+  channel_name: string;
+  inviter_name: string | null;
+  uses: number;
+  max_uses: number;
+  max_age: number;
+  expires_at: string | null;
+}
+
+export function createGuild(params: {
+  name: string;
+  iconDataUri?: string | null;
+  template?: string | null;
+}): Promise<unknown> {
+  return invoke("create_guild", params);
+}
+
+export function joinInvite(code: string): Promise<unknown> {
+  return invoke("join_invite", { code });
+}
+
+export function deleteGuild(guildId: string): Promise<void> {
+  return invoke("delete_guild", { guildId });
+}
+
+export function modifyGuildMemberVoice(params: {
+  guildId: string;
+  userId: string;
+  moveToChannel?: string | null;
+  disconnect?: boolean;
+  mute?: boolean;
+  deaf?: boolean;
+}): Promise<void> {
+  const moveToChannel = params.disconnect
+    ? null
+    : params.moveToChannel !== undefined
+      ? params.moveToChannel
+      : undefined;
+  return invoke("modify_guild_member_voice", {
+    guildId: params.guildId,
+    userId: params.userId,
+    moveToChannel,
+    mute: params.mute,
+    deaf: params.deaf,
+  });
+}
+
+export function updateGuildOverview(params: {
+  guildId: string;
+  name?: string | null;
+  description?: string | null;
+  iconDataUri?: string | null;
+  bannerDataUri?: string | null;
+  afkChannelId?: string | null;
+  afkTimeout?: number | null;
+  verificationLevel?: number | null;
+}): Promise<unknown> {
+  return invoke("update_guild_overview", params);
+}
+
+export function getGuildRolesAdmin(guildId: string): Promise<AdminRole[]> {
+  return invoke<AdminRole[]>("get_guild_roles_admin", { guildId });
+}
+
+export function createGuildRole(params: {
+  guildId: string;
+  name: string;
+  color: number;
+  hoist: boolean;
+  mentionable: boolean;
+  permissions: string;
+}): Promise<AdminRole> {
+  return invoke<AdminRole>("create_guild_role", params);
+}
+
+export function updateGuildRole(params: {
+  guildId: string;
+  roleId: string;
+  name: string;
+  color: number;
+  hoist: boolean;
+  mentionable: boolean;
+  permissions: string;
+}): Promise<void> {
+  return invoke("update_guild_role", params);
+}
+
+export function deleteGuildRole(guildId: string, roleId: string): Promise<void> {
+  return invoke("delete_guild_role", { guildId, roleId });
+}
+
+export function reorderGuildRoles(
+  guildId: string,
+  positions: Array<{ id: string; position: number }>
+): Promise<void> {
+  return invoke("reorder_guild_roles", { guildId, positions });
+}
+
+export function createGuildChannel(params: {
+  guildId: string;
+  name: string;
+  kind: number;
+  parentId?: string | null;
+  topic?: string | null;
+  nsfw?: boolean;
+  rateLimitPerUser?: number | null;
+  bitrate?: number | null;
+  userLimit?: number | null;
+}): Promise<unknown> {
+  return invoke("create_guild_channel", {
+    ...params,
+    nsfw: Boolean(params.nsfw),
+  });
+}
+
+export function updateGuildChannel(params: {
+  channelId: string;
+  name?: string | null;
+  topic?: string | null;
+  nsfw?: boolean | null;
+  rateLimitPerUser?: number | null;
+  bitrate?: number | null;
+  userLimit?: number | null;
+}): Promise<unknown> {
+  return invoke("update_guild_channel", params);
+}
+
+export function deleteGuildChannel(channelId: string): Promise<void> {
+  return invoke("delete_guild_channel", { channelId });
+}
+
+export function setChannelOverwrite(params: {
+  channelId: string;
+  targetId: string;
+  targetType: number;
+  allow: string;
+  deny: string;
+}): Promise<void> {
+  return invoke("set_channel_overwrite", params);
+}
+
+export function deleteChannelOverwrite(
+  channelId: string,
+  targetId: string
+): Promise<void> {
+  return invoke("delete_channel_overwrite", { channelId, targetId });
+}
+
+export function reorderGuildChannels(
+  guildId: string,
+  items: Array<{ id: string; position: number; parent_id?: string | null }>
+): Promise<void> {
+  return invoke("reorder_guild_channels", { guildId, items });
+}
+
+export function kickGuildMember(guildId: string, userId: string): Promise<void> {
+  return invoke("kick_guild_member", { guildId, userId });
+}
+
+export function banGuildMember(
+  guildId: string,
+  userId: string,
+  deleteMessageSeconds: number
+): Promise<void> {
+  return invoke("ban_guild_member", { guildId, userId, deleteMessageSeconds });
+}
+
+export function timeoutGuildMember(
+  guildId: string,
+  userId: string,
+  durationSecs: number | null
+): Promise<void> {
+  return invoke("timeout_guild_member", { guildId, userId, durationSecs });
+}
+
+export function setMemberRoles(
+  guildId: string,
+  userId: string,
+  roleIds: string[]
+): Promise<void> {
+  return invoke("set_member_roles", { guildId, userId, roleIds });
+}
+
+export function setMemberNickname(
+  guildId: string,
+  userId: string,
+  nick: string | null
+): Promise<void> {
+  return invoke("set_member_nickname", { guildId, userId, nick });
+}
+
+export function getGuildBans(guildId: string): Promise<GuildBanEntry[]> {
+  return invoke<GuildBanEntry[]>("get_guild_bans", { guildId });
+}
+
+export function unbanGuildMember(guildId: string, userId: string): Promise<void> {
+  return invoke("unban_guild_member", { guildId, userId });
+}
+
+export function getGuildAuditLogs(
+  guildId: string,
+  actionType?: number | null,
+  userId?: string | null
+): Promise<AuditLogEntry[]> {
+  return invoke<AuditLogEntry[]>("get_guild_audit_logs", {
+    guildId,
+    actionType: actionType ?? null,
+    userId: userId ?? null,
+  });
+}
+
+export function getGuildInvites(guildId: string): Promise<GuildInviteEntry[]> {
+  return invoke<GuildInviteEntry[]>("get_guild_invites", { guildId });
+}
+
+export function createCustomInvite(
+  channelId: string,
+  maxAge: number,
+  maxUses: number
+): Promise<string> {
+  return invoke<string>("create_custom_invite", { channelId, maxAge, maxUses });
+}
+
+export function revokeInvite(code: string): Promise<void> {
+  return invoke("revoke_invite", { code });
+}
+
+export function createGuildEmoji(
+  guildId: string,
+  name: string,
+  imageDataUri: string
+): Promise<unknown> {
+  return invoke("create_guild_emoji", { guildId, name, imageDataUri });
+}
+
+export function renameGuildEmoji(
+  guildId: string,
+  emojiId: string,
+  name: string
+): Promise<void> {
+  return invoke("rename_guild_emoji", { guildId, emojiId, name });
+}
+
+export function deleteGuildEmoji(guildId: string, emojiId: string): Promise<void> {
+  return invoke("delete_guild_emoji", { guildId, emojiId });
+}
+
+export function deleteGuildSticker(
+  guildId: string,
+  stickerId: string
+): Promise<void> {
+  return invoke("delete_guild_sticker", { guildId, stickerId });
+}
+
+// --- Phase 4: Multi-Account Isolation & Drop-In Plugin SDK ---
+
+export interface AccountIsolationInfo {
+  user_id: string;
+  cache_db_path: string;
+  ready_cache_path: string;
+}
+
+export interface ExternalPluginInfo {
+  id: string;
+  filename: string;
+  name: string;
+  version: string;
+  description: string;
+  author: string;
+  capabilities: string[];
+  source: string;
+}
+
+export function getAccountIsolationInfo(
+  userId: string
+): Promise<AccountIsolationInfo> {
+  return invoke<AccountIsolationInfo>("get_account_isolation_info", { userId });
+}
+
+export function listExternalPlugins(): Promise<ExternalPluginInfo[]> {
+  return invoke<ExternalPluginInfo[]>("list_external_plugins");
+}
+
+export function openPluginsFolder(): Promise<string> {
+  return invoke<string>("open_plugins_folder");
+}
+
+export function createExamplePlugin(): Promise<string> {
+  return invoke<string>("create_example_plugin");
+}
+
+// --- Phase 5: Polls, Forums, Events, Local Scheduler, Translator & Rich Presence ---
+
+export interface ForumPostSummary {
+  id: string;
+  parent_id: string;
+  name: string;
+  owner_id: string | null;
+  message_count: number;
+  member_count: number;
+  last_message_id: string | null;
+  created_at: string | null;
+  applied_tags: string[];
+  archived: boolean;
+}
+
+export interface ScheduledEventSummary {
+  id: string;
+  guild_id: string;
+  name: string;
+  description: string | null;
+  scheduled_start_time: string;
+  scheduled_end_time: string | null;
+  location: string | null;
+  image_url: string | null;
+  user_count: number;
+  status: number;
+}
+
+export interface ScheduledMessageEntry {
+  id: number;
+  channel_id: string;
+  channel_label: string;
+  content: string;
+  send_at_unix: number;
+}
+
+export function createPoll(params: {
+  channelId: string;
+  question: string;
+  answers: string[];
+  durationHours: number;
+  allowMultiselect: boolean;
+}): Promise<unknown> {
+  return invoke("create_poll", params);
+}
+
+export function votePollAnswer(
+  channelId: string,
+  messageId: string,
+  answerId: number,
+  add: boolean
+): Promise<void> {
+  return invoke("vote_poll_answer", { channelId, messageId, answerId, add });
+}
+
+export function getForumPosts(
+  guildId: string,
+  forumChannelId: string
+): Promise<ForumPostSummary[]> {
+  return invoke<ForumPostSummary[]>("get_forum_posts", {
+    guildId,
+    forumChannelId,
+  });
+}
+
+export function createForumPost(params: {
+  forumChannelId: string;
+  title: string;
+  content: string;
+  appliedTags: string[];
+}): Promise<unknown> {
+  return invoke("create_forum_post", params);
+}
+
+export function getGuildScheduledEvents(
+  guildId: string
+): Promise<ScheduledEventSummary[]> {
+  return invoke<ScheduledEventSummary[]>("get_guild_scheduled_events", {
+    guildId,
+  });
+}
+
+export function toggleEventRsvp(
+  guildId: string,
+  eventId: string,
+  interested: boolean
+): Promise<void> {
+  return invoke("toggle_event_rsvp", { guildId, eventId, interested });
+}
+
+export function translateMessageText(
+  text: string,
+  targetLang: string
+): Promise<string> {
+  return invoke<string>("translate_message_text", { text, targetLang });
+}
+
+export function scheduleLocalMessage(params: {
+  channelId: string;
+  channelLabel: string;
+  content: string;
+  sendAtUnix: number;
+}): Promise<ScheduledMessageEntry> {
+  return invoke<ScheduledMessageEntry>("schedule_local_message", params);
+}
+
+export function listScheduledMessages(): Promise<ScheduledMessageEntry[]> {
+  return invoke<ScheduledMessageEntry[]>("list_scheduled_messages");
+}
+
+export function deleteScheduledMessage(id: number): Promise<void> {
+  return invoke("delete_scheduled_message", { id });
+}
+
+export function drainDueScheduledMessages(): Promise<ScheduledMessageEntry[]> {
+  return invoke<ScheduledMessageEntry[]>("drain_due_scheduled_messages");
+}
+
+export function setCustomActivity(params: {
+  status: string;
+  activityType: number;
+  activityName: string;
+  details?: string | null;
+}): Promise<void> {
+  return invoke("set_custom_activity", params);
+}
+
+// --- Phase 6: Exporter, Local Wrapped Stats, Portable Backup & Redacted Diagnostics ---
+
+export interface ExportResult {
+  output_path: string;
+  message_count: number;
+  downloaded_assets: number;
+}
+
+export interface LocalWrappedStats {
+  total_messages: number;
+  total_channels: number;
+  top_channels: Array<[string, number]>;
+  top_words: Array<[string, number]>;
+  heatmap: number[][];
+}
+
+export function exportChannelArchive(params: {
+  channelId: string;
+  channelTitle: string;
+  format: "html" | "md" | "json";
+  includeMedia: boolean;
+}): Promise<ExportResult> {
+  return invoke<ExportResult>("export_channel_archive", params);
+}
+
+export function getLocalWrappedStats(): Promise<LocalWrappedStats> {
+  return invoke<LocalWrappedStats>("get_local_wrapped_stats");
+}
+
+export function exportPortableBackup(): Promise<string> {
+  return invoke<string>("export_portable_backup");
+}
+
+export function importPortableBackup(rawJson: string): Promise<number> {
+  return invoke<number>("import_portable_backup", { rawJson });
+}
+
+export function getRedactedDebugReport(): Promise<string> {
+  return invoke<string>("get_redacted_debug_report");
 }
 
 export function onVoiceStatus(

@@ -99,12 +99,23 @@ pub struct CustomEmoji {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PermissionOverwrite {
+    pub id: String,
+    /// 0 = role, 1 = member
+    pub kind: u8,
+    pub allow: String,
+    pub deny: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GuildRole {
     pub id: String,
     pub name: String,
     pub color: u32,
     pub position: i64,
     pub mentionable: bool,
+    #[serde(default)]
+    pub permissions: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -168,6 +179,12 @@ pub struct GuildSummary {
     pub id: String,
     pub name: String,
     pub icon_url: Option<String>,
+    #[serde(default)]
+    pub owner_id: Option<String>,
+    #[serde(default)]
+    pub my_role_ids: Vec<String>,
+    #[serde(default)]
+    pub everyone_permissions: Option<String>,
     pub channels: Vec<ChannelSummary>,
     #[serde(default)]
     pub emojis: Vec<CustomEmoji>,
@@ -199,6 +216,8 @@ pub struct ChannelSummary {
     pub can_view: bool,
     #[serde(default)]
     pub last_message_id: Option<String>,
+    #[serde(default)]
+    pub permission_overwrites: Vec<PermissionOverwrite>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -689,6 +708,31 @@ fn parse_guild_channel_with_view(
         .and_then(|v| v.as_str())
         .map(str::to_string);
 
+    let permission_overwrites = val
+        .get("permission_overwrites")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|ow| {
+                    Some(PermissionOverwrite {
+                        id: ow.get("id")?.as_str()?.to_string(),
+                        kind: ow.get("type").and_then(|v| v.as_u64()).unwrap_or(0) as u8,
+                        allow: ow
+                            .get("allow")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("0")
+                            .to_string(),
+                        deny: ow
+                            .get("deny")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("0")
+                            .to_string(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
     Some(ChannelSummary {
         id,
         guild_id,
@@ -699,6 +743,7 @@ fn parse_guild_channel_with_view(
         topic,
         can_view,
         last_message_id,
+        permission_overwrites,
     })
 }
 
@@ -1279,6 +1324,7 @@ pub fn parse_guild_with_context(
                     .get("mentionable")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false),
+                permissions: perms.to_string(),
             });
         }
     }
@@ -1369,10 +1415,14 @@ pub fn parse_guild_with_context(
         })
         .unwrap_or_default();
 
+    let everyone_permissions = role_perms.get(&id).map(|p| p.to_string());
     Some(GuildSummary {
         id,
         name,
         icon_url,
+        owner_id: owner_id.map(str::to_string),
+        my_role_ids: member_roles,
+        everyone_permissions,
         channels,
         emojis,
         roles,
@@ -1428,6 +1478,16 @@ fn format_api_error(status: StatusCode, raw_body: &str, body: &Value, path: &str
         StatusCode::TOO_MANY_REQUESTS => "Rate limited by Discord. Wait a moment.".to_string(),
         _ => format!("Discord request failed (HTTP {}).", status.as_u16()),
     }
+}
+
+pub async fn api_request_json(
+    client: &reqwest::Client,
+    token: &str,
+    method: Method,
+    path: &str,
+    body: Option<Value>,
+) -> Result<Value, String> {
+    request_json(client, token, method, path, body).await
 }
 
 async fn request_json(

@@ -288,7 +288,27 @@ Discclient/
 
 ---
 
-## 8. Running, Building & Testing Locally
+## 8. v0.5.0 Complete Power-User Replacement Suite (Phases 1–6)
+
+- **Phase 1 — 0ms Media Disk Cache & Performance (`media_cache.rs`, `MediaLightbox.tsx`, `MainShell.tsx`):**
+  - Rust LRU media disk cache (`AppData/media_cache/`) with configurable 250 MB – 5 GB limit slider, Clear button, and host allowlist.
+  - Adjacent Lightbox image preloading, `React.lazy` code-split heavy overlays, idle tab RAM trimming, CSS `contain`/`content-visibility`, and toggleable Auto Low-Power Mode when unfocused.
+- **Phase 2 — Native OS & Desktop Integration (`desktop.rs`):**
+  - Native Tauri v2 System Tray icon with unread/voice tooltip badge and quick menu (Show/Hide, Status switcher, Toggle Mute/Deafen, Quit), toggleable Minimize/Close-to-Tray, click-to-jump OS notifications, atomic `AppData/window_state.json` geometry persistence, `discclient://` / `discord://` deep link parser, configurable voice hotkeys (`Ctrl+Shift+M` / `Ctrl+Shift+D`), and composer spellcheck toggle.
+- **Phase 3 — Permissions Engine, Server Creation, Admin & Voice Moderation (`src/utils/permissions.ts`, `guild_admin.rs`, `CreateServerModal.tsx`, `ServerSettingsModal.tsx`):**
+  - BigInt effective guild & channel permissions engine (`computeGuildPermissions`, `computeChannelPermissions`).
+  - `+` Add/Join Server modal (templates + invite join), full Server Settings modal (Overview + owner-only Delete Server, Roles CRUD + Permission Matrix + Drag-and-Drop Hierarchy, Channels/Categories CRUD + Allow/Inherit/Deny Overwrites, Bans Manager, Audit Log Viewer, Invites & Emoji/Sticker Manager).
+  - Drag-and-drop voice user moving (`MOVE_MEMBERS`), right-click voice admin menu (Move, Disconnect, Server Mute/Deafen + red server-mod indicators), drag-and-drop channel sorting, and permission-gated member moderation (Kick, Ban, Timeout, Nickname).
+- **Phase 4 — Multi-Account Isolation & Drop-In Plugin SDK (`accounts.rs`, `plugins.rs`, `src/plugins/sdk.ts`):**
+  - Per-account isolated cache paths + `0600` multi-account storage, dynamic `AppData/plugins/*.js` loader with static capability badges, error-bounded `window.DiscclientAPI` SDK, "Open Plugins Folder", "Reload All Plugins", and 1-click `hello-world.js` starter generator.
+- **Phase 5 — Rich Chat & Community Parity (`community.rs`, `ForumView.tsx`, `CommunityModals.tsx`):**
+  - Interactive Discord Polls, full Forum Channels view & New Post composer, Scheduled Server Events + RSVP, inline `#channel` autocomplete, multi-message bulk selection (`Shift+Click` → Copy Transcript / Delete Own), SQLite local Scheduled Messages with 5s auto-dispatcher, inline Message Translator, and custom Gateway Rich Presence activity setter.
+- **Phase 6 — Data Sovereignty & Power Tools (`exporter.rs`, `PowerToolsModals.tsx`):**
+  - Standalone HTML / Markdown / JSON Chat & DM Exporter with optional `assets/` media bundling, 100% offline "Discclient Stats / Wrapped" dashboard (7×24 activity heatmap, top channels, top words), 1-click portable Settings/Theme/Bookmarks Backup & Restore, Keyboard Shortcut Cheat Sheet (`Ctrl+/`), Global Command Palette (`Ctrl+Shift+P`), and Redacted Diagnostics Report (scrubbing all tokens & emails).
+
+---
+
+## 9. Running, Building & Testing Locally
 
 ```bash
 # Install dependencies and run in development mode:

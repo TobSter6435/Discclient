@@ -20,12 +20,20 @@ import {
   VoiceStateInfo,
   displayNameOf,
   formatDmTitle,
+  formatError,
   getDmAvatar,
   handleOf,
   isSnowflakeNewer,
+  modifyGuildMemberVoice,
   prefetchChannelMessages,
+  reorderGuildChannels,
   setVoiceUserAudio,
 } from "../lib/api";
+import {
+  PERM,
+  computeGuildPermissions,
+  hasPerm,
+} from "../utils/permissions";
 import {
   ClientSettings,
   UserVolumePref,
@@ -199,7 +207,18 @@ export const Sidebar = memo(function Sidebar({
     name: string;
     user: UserSummary | null;
     guildId: string;
+    voiceState: VoiceStateInfo;
   } | null>(null);
+  const [dragVoiceTargetId, setDragVoiceTargetId] = useState<string | null>(null);
+  const [dragChannelId, setDragChannelId] = useState<string | null>(null);
+  const guildPerms = useMemo(
+    () => computeGuildPermissions(selectedGuild, currentUser.id),
+    [selectedGuild, currentUser.id]
+  );
+  const canMoveVoice = hasPerm(guildPerms, PERM.MOVE_MEMBERS);
+  const canMuteVoice = hasPerm(guildPerms, PERM.MUTE_MEMBERS);
+  const canDeafenVoice = hasPerm(guildPerms, PERM.DEAFEN_MEMBERS);
+  const canManageChannels = hasPerm(guildPerms, PERM.MANAGE_CHANNELS);
   const voiceUserMenuRef = useRef<HTMLDivElement | null>(null);
   const switcherRef = useRef<HTMLDivElement | null>(null);
   const sidebarScrollRef = useRef<HTMLDivElement | null>(null);
@@ -554,7 +573,67 @@ export const Sidebar = memo(function Sidebar({
         : [];
 
       return (
-        <div key={channel.id} className="channel-row-group">
+        <div
+          key={channel.id}
+          className={`channel-row-group ${dragVoiceTargetId === channel.id ? "is-voice-drop-target" : ""}`}
+          draggable={canManageChannels}
+          onDragStart={(e) => {
+            if (!canManageChannels) return;
+            setDragChannelId(channel.id);
+            e.dataTransfer.setData("text/x-channel-id", channel.id);
+          }}
+          onDragEnd={() => {
+            setDragChannelId(null);
+            setDragVoiceTargetId(null);
+          }}
+          onDragOver={(e) => {
+            if (
+              (isVoice && canMoveVoice && e.dataTransfer.types.includes("text/x-voice-user")) ||
+              (canManageChannels && dragChannelId && dragChannelId !== channel.id)
+            ) {
+              e.preventDefault();
+              if (isVoice && e.dataTransfer.types.includes("text/x-voice-user")) {
+                setDragVoiceTargetId(channel.id);
+              }
+            }
+          }}
+          onDragLeave={() => {
+            if (dragVoiceTargetId === channel.id) setDragVoiceTargetId(null);
+          }}
+          onDrop={(e) => {
+            e.preventDefault();
+            setDragVoiceTargetId(null);
+            const rawVoice = e.dataTransfer.getData("text/x-voice-user");
+            if (rawVoice && isVoice && canMoveVoice) {
+              try {
+                const parsed = JSON.parse(rawVoice) as {
+                  userId: string;
+                  guildId: string;
+                };
+                if (parsed.guildId === guild.id) {
+                  void modifyGuildMemberVoice({
+                    guildId: parsed.guildId,
+                    userId: parsed.userId,
+                    moveToChannel: channel.id,
+                  }).catch(() => {});
+                }
+              } catch {
+                // ignore
+              }
+              return;
+            }
+            if (canManageChannels && dragChannelId && dragChannelId !== channel.id) {
+              void reorderGuildChannels(guild.id, [
+                {
+                  id: dragChannelId,
+                  position: channel.position,
+                  parent_id: channel.parent_id,
+                },
+              ]).catch(() => {});
+              setDragChannelId(null);
+            }
+          }}
+        >
           <button
             type="button"
             className={[
@@ -650,26 +729,38 @@ export const Sidebar = memo(function Sidebar({
                   <div
                     key={vs.user_id}
                     className={`voice-channel-user-row ${speaking ? "is-speaking" : ""}`}
+                    draggable={canMoveVoice}
+                    onDragStart={(e) => {
+                      if (!canMoveVoice) return;
+                      e.stopPropagation();
+                      e.dataTransfer.setData(
+                        "text/x-voice-user",
+                        JSON.stringify({ userId: vs.user_id, guildId: guild.id })
+                      );
+                    }}
                     onClick={() => {
                       if (vs.user) onOpenUserProfile(vs.user, guild.id);
                     }}
                     onContextMenu={(e) => {
-                      if (vs.user_id === currentUser.id) return;
+                      if (vs.user_id === currentUser.id && !canMoveVoice && !canMuteVoice && !canDeafenVoice) return;
                       e.preventDefault();
                       e.stopPropagation();
                       setVoiceUserMenu({
-                        x: Math.min(e.clientX, window.innerWidth - 240),
-                        y: Math.min(e.clientY, window.innerHeight - 190),
+                        x: Math.min(e.clientX, window.innerWidth - 250),
+                        y: Math.min(e.clientY, window.innerHeight - 280),
                         userId: vs.user_id,
                         name: uname,
                         user: vs.user,
                         guildId: guild.id,
+                        voiceState: vs,
                       });
                     }}
                     title={
-                      vs.user_id === currentUser.id
-                        ? uname
-                        : `${uname} (Right-click for 0%–400% clean volume boost & mute)`
+                      canMoveVoice
+                        ? `${uname} (Drag to another voice channel to move · Right-click for audio & moderation)`
+                        : vs.user_id === currentUser.id
+                          ? uname
+                          : `${uname} (Right-click for 0%–400% clean volume boost & mute)`
                     }
                   >
                     <span className={`voice-mini-avatar-wrap ${speaking ? "is-speaking" : ""}`}>
@@ -685,8 +776,20 @@ export const Sidebar = memo(function Sidebar({
                     <span className="voice-mini-flags">
                       {vs.self_stream && <span className="voice-mini-live">LIVE</span>}
                       {vs.self_video && <IconVideo size={11} />}
-                      {(vs.self_mute || vs.mute) && <IconMicOff size={11} />}
-                      {(vs.self_deaf || vs.deaf) && <IconDeafen size={11} />}
+                      {vs.mute ? (
+                        <span className="voice-flag-server-mod" title="Server Muted">
+                          <IconMicOff size={11} />
+                        </span>
+                      ) : vs.self_mute ? (
+                        <IconMicOff size={11} />
+                      ) : null}
+                      {vs.deaf ? (
+                        <span className="voice-flag-server-mod" title="Server Deafened">
+                          <IconDeafen size={11} />
+                        </span>
+                      ) : vs.self_deaf ? (
+                        <IconDeafen size={11} />
+                      ) : null}
                     </span>
                   </div>
                 );
@@ -1504,6 +1607,94 @@ export const Sidebar = memo(function Sidebar({
                 </button>
               )}
             </div>
+            {(canMoveVoice || canMuteVoice || canDeafenVoice) && selectedGuild && (
+              <>
+                <div className="ctx-divider" />
+                <div className="voice-mod-section">
+                  {canMoveVoice && (
+                    <select
+                      className="text-input"
+                      style={{ height: 28, fontSize: 12 }}
+                      defaultValue=""
+                      onChange={(e) => {
+                        const targetCh = e.target.value;
+                        if (!targetCh) return;
+                        void modifyGuildMemberVoice({
+                          guildId: voiceUserMenu.guildId,
+                          userId: voiceUserMenu.userId,
+                          moveToChannel: targetCh,
+                        }).catch((err) => console.error(formatError(err)));
+                        setVoiceUserMenu(null);
+                      }}
+                    >
+                      <option value="" disabled>
+                        Move to Voice Channel…
+                      </option>
+                      {selectedGuild.channels
+                        .filter((c) => c.kind === 2 || c.kind === 13)
+                        .map((vc) => (
+                          <option key={vc.id} value={vc.id}>
+                            {vc.name}
+                          </option>
+                        ))}
+                    </select>
+                  )}
+                  {canMuteVoice && (
+                    <button
+                      type="button"
+                      className="ctx-item"
+                      onClick={() => {
+                        void modifyGuildMemberVoice({
+                          guildId: voiceUserMenu.guildId,
+                          userId: voiceUserMenu.userId,
+                          mute: !voiceUserMenu.voiceState.mute,
+                        }).catch(() => {});
+                        setVoiceUserMenu(null);
+                      }}
+                    >
+                      {voiceUserMenu.voiceState.mute
+                        ? "Remove Server Mute"
+                        : "Server Mute"}
+                    </button>
+                  )}
+                  {canDeafenVoice && (
+                    <button
+                      type="button"
+                      className="ctx-item"
+                      onClick={() => {
+                        void modifyGuildMemberVoice({
+                          guildId: voiceUserMenu.guildId,
+                          userId: voiceUserMenu.userId,
+                          deaf: !voiceUserMenu.voiceState.deaf,
+                        }).catch(() => {});
+                        setVoiceUserMenu(null);
+                      }}
+                    >
+                      {voiceUserMenu.voiceState.deaf
+                        ? "Remove Server Deafen"
+                        : "Server Deafen"}
+                    </button>
+                  )}
+                  {canMoveVoice && (
+                    <button
+                      type="button"
+                      className="ctx-item ctx-item-danger"
+                      onClick={() => {
+                        void modifyGuildMemberVoice({
+                          guildId: voiceUserMenu.guildId,
+                          userId: voiceUserMenu.userId,
+                          disconnect: true,
+                        }).catch(() => {});
+                        setVoiceUserMenu(null);
+                      }}
+                    >
+                      Disconnect from Voice
+                    </button>
+                  )}
+                </div>
+              </>
+            )}
+
             {voiceUserMenu.user && (
               <button
                 type="button"

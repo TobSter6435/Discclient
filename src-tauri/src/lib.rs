@@ -1,9 +1,16 @@
+mod accounts;
 mod auth;
 mod cache;
 mod cli;
+mod community;
+mod desktop;
 mod discord;
+mod exporter;
 mod gateway;
+mod guild_admin;
+mod media_cache;
 mod media_stream;
+mod plugins;
 mod settings;
 mod storage;
 mod voice;
@@ -11,6 +18,7 @@ mod voicemod;
 
 pub use cli::maybe_run_cli;
 
+use accounts::AccountIsolationInfo;
 use auth::{AuthError, DiscordUser};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
@@ -18,13 +26,22 @@ use cache::{
     BookmarkEntry, CacheDb, CacheStats, ChannelMessageLogs, LocalSearchHit, OpenGraphMeta,
     PendingAction,
 };
+use community::{ForumPostSummary, ScheduledEventSummary, ScheduledMessageEntry};
+use exporter::{ExportResult, LocalWrappedStats};
+use desktop::{DeepLinkTarget, DesktopState, WindowState};
 use discord::{
     AccountDetails, ApplicationCommand, AuthSessionInfo, ChannelSummary, DmChannel, GifResult,
     GuildFolder, GuildSoundboardSound, Message, SlashCommandOptionInput, StickerPack, UploadFile,
     UserConnection, UserProfile,
 };
 use gateway::{GatewayManager, ReadySnapshot};
+use guild_admin::{
+    AdminRole, AuditLogEntry, ChannelPositionInput, GuildBanEntry, GuildInviteEntry,
+    RolePositionInput,
+};
+use media_cache::{CachedMediaResult, MediaCache, MediaCacheStats};
 use media_stream::{CaptureSourceInfo, MediaStreamManager, StreamDescriptor, StreamFrameSync};
+use plugins::ExternalPluginInfo;
 use serde_json::Value;
 use settings::{LocalProfileOverride, ProfileOverridesMap};
 use voice::{
@@ -33,7 +50,6 @@ use voice::{
 use voicemod::{VoicemodManager, VoicemodState};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -720,47 +736,54 @@ async fn save_guild_folders(
 }
 
 #[tauri::command]
-fn send_desktop_notification(title: String, body: String) {
-    let safe_title: String = title.chars().take(120).collect();
-    let safe_body: String = body.chars().take(280).collect();
+fn send_desktop_notification(
+    app: AppHandle,
+    title: String,
+    body: String,
+    channel_id: Option<String>,
+    guild_id: Option<String>,
+    message_id: Option<String>,
+) {
+    desktop::send_notification_with_jump(app, title, body, channel_id, guild_id, message_id);
+}
 
-    std::thread::spawn(move || {
-        #[cfg(target_os = "linux")]
-        {
-            let _ = Command::new("notify-send")
-                .arg("--app-name=Discclient")
-                .arg("--")
-                .arg(&safe_title)
-                .arg(&safe_body)
-                .status();
-        }
-        #[cfg(target_os = "macos")]
-        {
-            let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
-            let script = format!(
-                "display notification \"{}\" with title \"{}\"",
-                esc(&safe_body),
-                esc(&safe_title)
-            );
-            let _ = Command::new("osascript").arg("-e").arg(&script).status();
-        }
-        #[cfg(target_os = "windows")]
-        {
-            let esc = |s: &str| s.replace('\'', "''");
-            let ps = format!(
-                "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null; \
-                 $t = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02); \
-                 $t.GetElementsByTagName('text').Item(0).AppendChild($t.CreateTextNode('{}')) > $null; \
-                 $t.GetElementsByTagName('text').Item(1).AppendChild($t.CreateTextNode('{}')) > $null; \
-                 [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Discclient').Show([Windows.UI.Notifications.ToastNotification]::new($t))",
-                esc(&safe_title),
-                esc(&safe_body)
-            );
-            let _ = Command::new("powershell")
-                .args(["-NoProfile", "-Command", &ps])
-                .status();
-        }
-    });
+#[tauri::command]
+fn set_tray_behavior(
+    desktop_state: State<'_, DesktopState>,
+    minimize_to_tray: bool,
+    close_to_tray: bool,
+) {
+    desktop_state
+        .minimize_to_tray
+        .store(minimize_to_tray, Ordering::Relaxed);
+    desktop_state
+        .close_to_tray
+        .store(close_to_tray, Ordering::Relaxed);
+}
+
+#[tauri::command]
+fn update_tray_status(
+    app: AppHandle,
+    unread_mentions: u32,
+    in_call: bool,
+    muted: bool,
+) {
+    desktop::update_tray_tooltip(&app, unread_mentions, in_call, muted);
+}
+
+#[tauri::command]
+fn take_pending_deep_link(desktop_state: State<'_, DesktopState>) -> Option<DeepLinkTarget> {
+    desktop_state.take_pending_deep_link()
+}
+
+#[tauri::command]
+fn open_deep_link(app: AppHandle, uri: String) -> Option<DeepLinkTarget> {
+    let parsed = desktop::parse_deep_link(&uri);
+    if let Some(ref target) = parsed {
+        desktop::focus_main_window(&app);
+        let _ = app.emit("deep-link", target.clone());
+    }
+    parsed
 }
 
 // --- Gateway & Discord REST commands (all read from shared AppState) ---
@@ -2100,6 +2123,740 @@ fn voicemod_refresh_catalog(voicemod: State<'_, VoicemodManager>) -> Result<(), 
     voicemod.refresh_catalog()
 }
 
+#[tauri::command]
+fn get_media_cache_stats(media_cache: State<'_, MediaCache>) -> MediaCacheStats {
+    media_cache.stats()
+}
+
+#[tauri::command]
+fn set_media_cache_limit(
+    media_cache: State<'_, MediaCache>,
+    limit_mb: u64,
+) -> MediaCacheStats {
+    media_cache.set_limit_mb(limit_mb)
+}
+
+#[tauri::command]
+fn clear_media_cache(media_cache: State<'_, MediaCache>) -> Result<MediaCacheStats, String> {
+    media_cache.clear()
+}
+
+#[tauri::command]
+async fn fetch_cached_media(
+    state: State<'_, AppState>,
+    media_cache: State<'_, MediaCache>,
+    url: String,
+) -> Result<CachedMediaResult, String> {
+    media_cache.fetch_or_get(&state.http, &url).await
+}
+
+// --- Phase 3: Server Creation, Admin & Voice Moderation Commands ---
+
+#[tauri::command]
+async fn create_guild(
+    state: State<'_, AppState>,
+    name: String,
+    icon_data_uri: Option<String>,
+    template: Option<String>,
+) -> Result<Value, String> {
+    let token = require_token(&state)?;
+    guild_admin::create_guild(
+        &state.http,
+        &token,
+        &name,
+        icon_data_uri.as_deref(),
+        template.as_deref(),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn join_invite(state: State<'_, AppState>, code: String) -> Result<Value, String> {
+    let token = require_token(&state)?;
+    guild_admin::join_invite(&state.http, &token, &code).await
+}
+
+#[tauri::command]
+async fn delete_guild(state: State<'_, AppState>, guild_id: String) -> Result<(), String> {
+    let token = require_token(&state)?;
+    guild_admin::delete_guild(&state.http, &token, &guild_id).await
+}
+
+#[tauri::command]
+async fn modify_guild_member_voice(
+    state: State<'_, AppState>,
+    guild_id: String,
+    user_id: String,
+    move_to_channel: Option<Option<String>>,
+    mute: Option<bool>,
+    deaf: Option<bool>,
+) -> Result<(), String> {
+    let token = require_token(&state)?;
+    let ch_ref = move_to_channel.as_ref().map(|inner| inner.as_deref());
+    guild_admin::modify_guild_member_voice(&state.http, &token, &guild_id, &user_id, ch_ref, mute, deaf)
+        .await
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn update_guild_overview(
+    state: State<'_, AppState>,
+    guild_id: String,
+    name: Option<String>,
+    description: Option<String>,
+    icon_data_uri: Option<String>,
+    banner_data_uri: Option<String>,
+    afk_channel_id: Option<Option<String>>,
+    afk_timeout: Option<u32>,
+    verification_level: Option<u8>,
+) -> Result<Value, String> {
+    let token = require_token(&state)?;
+    let afk_ref = afk_channel_id.as_ref().map(|inner| inner.as_deref());
+    guild_admin::update_guild_overview(
+        &state.http,
+        &token,
+        &guild_id,
+        name.as_deref(),
+        description.as_deref(),
+        icon_data_uri.as_deref(),
+        banner_data_uri.as_deref(),
+        afk_ref,
+        afk_timeout,
+        verification_level,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn get_guild_roles_admin(
+    state: State<'_, AppState>,
+    guild_id: String,
+) -> Result<Vec<AdminRole>, String> {
+    let token = require_token(&state)?;
+    guild_admin::get_guild_roles(&state.http, &token, &guild_id).await
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn create_guild_role(
+    state: State<'_, AppState>,
+    guild_id: String,
+    name: String,
+    color: u32,
+    hoist: bool,
+    mentionable: bool,
+    permissions: String,
+) -> Result<AdminRole, String> {
+    let token = require_token(&state)?;
+    guild_admin::create_guild_role(
+        &state.http,
+        &token,
+        &guild_id,
+        &name,
+        color,
+        hoist,
+        mentionable,
+        &permissions,
+    )
+    .await
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn update_guild_role(
+    state: State<'_, AppState>,
+    guild_id: String,
+    role_id: String,
+    name: String,
+    color: u32,
+    hoist: bool,
+    mentionable: bool,
+    permissions: String,
+) -> Result<(), String> {
+    let token = require_token(&state)?;
+    guild_admin::update_guild_role(
+        &state.http,
+        &token,
+        &guild_id,
+        &role_id,
+        &name,
+        color,
+        hoist,
+        mentionable,
+        &permissions,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn delete_guild_role(
+    state: State<'_, AppState>,
+    guild_id: String,
+    role_id: String,
+) -> Result<(), String> {
+    let token = require_token(&state)?;
+    guild_admin::delete_guild_role(&state.http, &token, &guild_id, &role_id).await
+}
+
+#[tauri::command]
+async fn reorder_guild_roles(
+    state: State<'_, AppState>,
+    guild_id: String,
+    positions: Vec<RolePositionInput>,
+) -> Result<(), String> {
+    let token = require_token(&state)?;
+    guild_admin::reorder_guild_roles(&state.http, &token, &guild_id, &positions).await
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn create_guild_channel(
+    state: State<'_, AppState>,
+    guild_id: String,
+    name: String,
+    kind: u8,
+    parent_id: Option<String>,
+    topic: Option<String>,
+    nsfw: bool,
+    rate_limit_per_user: Option<u32>,
+    bitrate: Option<u32>,
+    user_limit: Option<u32>,
+) -> Result<Value, String> {
+    let token = require_token(&state)?;
+    guild_admin::create_guild_channel(
+        &state.http,
+        &token,
+        &guild_id,
+        &name,
+        kind,
+        parent_id.as_deref(),
+        topic.as_deref(),
+        nsfw,
+        rate_limit_per_user,
+        bitrate,
+        user_limit,
+    )
+    .await
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn update_guild_channel(
+    state: State<'_, AppState>,
+    channel_id: String,
+    name: Option<String>,
+    topic: Option<String>,
+    nsfw: Option<bool>,
+    rate_limit_per_user: Option<u32>,
+    bitrate: Option<u32>,
+    user_limit: Option<u32>,
+) -> Result<Value, String> {
+    let token = require_token(&state)?;
+    guild_admin::update_guild_channel(
+        &state.http,
+        &token,
+        &channel_id,
+        name.as_deref(),
+        topic.as_deref(),
+        nsfw,
+        rate_limit_per_user,
+        bitrate,
+        user_limit,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn delete_guild_channel(
+    state: State<'_, AppState>,
+    channel_id: String,
+) -> Result<(), String> {
+    let token = require_token(&state)?;
+    guild_admin::delete_guild_channel(&state.http, &token, &channel_id).await
+}
+
+#[tauri::command]
+async fn set_channel_overwrite(
+    state: State<'_, AppState>,
+    channel_id: String,
+    target_id: String,
+    target_type: u8,
+    allow: String,
+    deny: String,
+) -> Result<(), String> {
+    let token = require_token(&state)?;
+    guild_admin::set_channel_overwrite(
+        &state.http,
+        &token,
+        &channel_id,
+        &target_id,
+        target_type,
+        &allow,
+        &deny,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn delete_channel_overwrite(
+    state: State<'_, AppState>,
+    channel_id: String,
+    target_id: String,
+) -> Result<(), String> {
+    let token = require_token(&state)?;
+    guild_admin::delete_channel_overwrite(&state.http, &token, &channel_id, &target_id).await
+}
+
+#[tauri::command]
+async fn reorder_guild_channels(
+    state: State<'_, AppState>,
+    guild_id: String,
+    items: Vec<ChannelPositionInput>,
+) -> Result<(), String> {
+    let token = require_token(&state)?;
+    guild_admin::reorder_guild_channels(&state.http, &token, &guild_id, &items).await
+}
+
+#[tauri::command]
+async fn kick_guild_member(
+    state: State<'_, AppState>,
+    guild_id: String,
+    user_id: String,
+) -> Result<(), String> {
+    let token = require_token(&state)?;
+    guild_admin::kick_guild_member(&state.http, &token, &guild_id, &user_id).await
+}
+
+#[tauri::command]
+async fn ban_guild_member(
+    state: State<'_, AppState>,
+    guild_id: String,
+    user_id: String,
+    delete_message_seconds: u32,
+) -> Result<(), String> {
+    let token = require_token(&state)?;
+    guild_admin::ban_guild_member(
+        &state.http,
+        &token,
+        &guild_id,
+        &user_id,
+        delete_message_seconds,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn timeout_guild_member(
+    state: State<'_, AppState>,
+    guild_id: String,
+    user_id: String,
+    duration_secs: Option<u64>,
+) -> Result<(), String> {
+    let token = require_token(&state)?;
+    guild_admin::timeout_guild_member(&state.http, &token, &guild_id, &user_id, duration_secs)
+        .await
+}
+
+#[tauri::command]
+async fn set_member_roles(
+    state: State<'_, AppState>,
+    guild_id: String,
+    user_id: String,
+    role_ids: Vec<String>,
+) -> Result<(), String> {
+    let token = require_token(&state)?;
+    guild_admin::set_member_roles(&state.http, &token, &guild_id, &user_id, &role_ids).await
+}
+
+#[tauri::command]
+async fn set_member_nickname(
+    state: State<'_, AppState>,
+    guild_id: String,
+    user_id: String,
+    nick: Option<String>,
+) -> Result<(), String> {
+    let token = require_token(&state)?;
+    guild_admin::set_member_nickname(&state.http, &token, &guild_id, &user_id, nick.as_deref())
+        .await
+}
+
+#[tauri::command]
+async fn get_guild_bans(
+    state: State<'_, AppState>,
+    guild_id: String,
+) -> Result<Vec<GuildBanEntry>, String> {
+    let token = require_token(&state)?;
+    guild_admin::get_guild_bans(&state.http, &token, &guild_id).await
+}
+
+#[tauri::command]
+async fn unban_guild_member(
+    state: State<'_, AppState>,
+    guild_id: String,
+    user_id: String,
+) -> Result<(), String> {
+    let token = require_token(&state)?;
+    guild_admin::unban_guild_member(&state.http, &token, &guild_id, &user_id).await
+}
+
+#[tauri::command]
+async fn get_guild_audit_logs(
+    state: State<'_, AppState>,
+    guild_id: String,
+    action_type: Option<u32>,
+    user_id: Option<String>,
+) -> Result<Vec<AuditLogEntry>, String> {
+    let token = require_token(&state)?;
+    guild_admin::get_guild_audit_logs(
+        &state.http,
+        &token,
+        &guild_id,
+        action_type,
+        user_id.as_deref(),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn get_guild_invites(
+    state: State<'_, AppState>,
+    guild_id: String,
+) -> Result<Vec<GuildInviteEntry>, String> {
+    let token = require_token(&state)?;
+    guild_admin::get_guild_invites(&state.http, &token, &guild_id).await
+}
+
+#[tauri::command]
+async fn create_custom_invite(
+    state: State<'_, AppState>,
+    channel_id: String,
+    max_age: u32,
+    max_uses: u32,
+) -> Result<String, String> {
+    let token = require_token(&state)?;
+    guild_admin::create_custom_invite(&state.http, &token, &channel_id, max_age, max_uses).await
+}
+
+#[tauri::command]
+async fn revoke_invite(state: State<'_, AppState>, code: String) -> Result<(), String> {
+    let token = require_token(&state)?;
+    guild_admin::revoke_invite(&state.http, &token, &code).await
+}
+
+#[tauri::command]
+async fn create_guild_emoji(
+    state: State<'_, AppState>,
+    guild_id: String,
+    name: String,
+    image_data_uri: String,
+) -> Result<Value, String> {
+    let token = require_token(&state)?;
+    guild_admin::create_guild_emoji(&state.http, &token, &guild_id, &name, &image_data_uri).await
+}
+
+#[tauri::command]
+async fn rename_guild_emoji(
+    state: State<'_, AppState>,
+    guild_id: String,
+    emoji_id: String,
+    name: String,
+) -> Result<(), String> {
+    let token = require_token(&state)?;
+    guild_admin::rename_guild_emoji(&state.http, &token, &guild_id, &emoji_id, &name).await
+}
+
+#[tauri::command]
+async fn delete_guild_emoji(
+    state: State<'_, AppState>,
+    guild_id: String,
+    emoji_id: String,
+) -> Result<(), String> {
+    let token = require_token(&state)?;
+    guild_admin::delete_guild_emoji(&state.http, &token, &guild_id, &emoji_id).await
+}
+
+#[tauri::command]
+async fn delete_guild_sticker(
+    state: State<'_, AppState>,
+    guild_id: String,
+    sticker_id: String,
+) -> Result<(), String> {
+    let token = require_token(&state)?;
+    guild_admin::delete_guild_sticker(&state.http, &token, &guild_id, &sticker_id).await
+}
+
+// --- Phase 4: Per-Account Isolation & Drop-In Plugin Loader ---
+
+#[tauri::command]
+fn get_account_isolation_info(
+    app: AppHandle,
+    user_id: String,
+) -> Result<AccountIsolationInfo, String> {
+    let app_dir = app
+        .path()
+        .resolve("", BaseDirectory::AppData)
+        .map_err(|e| format!("Failed resolving AppData: {e}"))?;
+    Ok(accounts::isolation_info(&app_dir, &user_id))
+}
+
+#[tauri::command]
+fn list_external_plugins(app: AppHandle) -> Result<Vec<ExternalPluginInfo>, String> {
+    let app_dir = app
+        .path()
+        .resolve("", BaseDirectory::AppData)
+        .map_err(|e| format!("Failed resolving AppData: {e}"))?;
+    Ok(plugins::list_external_plugins(&app_dir))
+}
+
+#[tauri::command]
+fn open_plugins_folder(app: AppHandle) -> Result<String, String> {
+    let app_dir = app
+        .path()
+        .resolve("", BaseDirectory::AppData)
+        .map_err(|e| format!("Failed resolving AppData: {e}"))?;
+    plugins::open_plugins_folder(&app_dir)
+}
+
+#[tauri::command]
+fn create_example_plugin(app: AppHandle) -> Result<String, String> {
+    let app_dir = app
+        .path()
+        .resolve("", BaseDirectory::AppData)
+        .map_err(|e| format!("Failed resolving AppData: {e}"))?;
+    plugins::create_example_plugin(&app_dir)
+}
+
+// --- Phase 5: Polls, Forums, Scheduled Events, Local Scheduler, Translator & Rich Presence ---
+
+#[tauri::command]
+async fn create_poll(
+    state: State<'_, AppState>,
+    channel_id: String,
+    question: String,
+    answers: Vec<String>,
+    duration_hours: u32,
+    allow_multiselect: bool,
+) -> Result<Value, String> {
+    let token = require_token(&state)?;
+    community::create_poll(
+        &state.http,
+        &token,
+        &channel_id,
+        &question,
+        &answers,
+        duration_hours,
+        allow_multiselect,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn vote_poll_answer(
+    state: State<'_, AppState>,
+    channel_id: String,
+    message_id: String,
+    answer_id: u32,
+    add: bool,
+) -> Result<(), String> {
+    let token = require_token(&state)?;
+    community::vote_poll_answer(&state.http, &token, &channel_id, &message_id, answer_id, add)
+        .await
+}
+
+#[tauri::command]
+async fn get_forum_posts(
+    state: State<'_, AppState>,
+    guild_id: String,
+    forum_channel_id: String,
+) -> Result<Vec<ForumPostSummary>, String> {
+    let token = require_token(&state)?;
+    community::get_forum_posts(&state.http, &token, &guild_id, &forum_channel_id).await
+}
+
+#[tauri::command]
+async fn create_forum_post(
+    state: State<'_, AppState>,
+    forum_channel_id: String,
+    title: String,
+    content: String,
+    applied_tags: Vec<String>,
+) -> Result<Value, String> {
+    let token = require_token(&state)?;
+    community::create_forum_post(
+        &state.http,
+        &token,
+        &forum_channel_id,
+        &title,
+        &content,
+        &applied_tags,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn get_guild_scheduled_events(
+    state: State<'_, AppState>,
+    guild_id: String,
+) -> Result<Vec<ScheduledEventSummary>, String> {
+    let token = require_token(&state)?;
+    community::get_guild_scheduled_events(&state.http, &token, &guild_id).await
+}
+
+#[tauri::command]
+async fn toggle_event_rsvp(
+    state: State<'_, AppState>,
+    guild_id: String,
+    event_id: String,
+    interested: bool,
+) -> Result<(), String> {
+    let token = require_token(&state)?;
+    community::toggle_event_rsvp(&state.http, &token, &guild_id, &event_id, interested).await
+}
+
+#[tauri::command]
+async fn translate_message_text(
+    state: State<'_, AppState>,
+    text: String,
+    target_lang: String,
+) -> Result<String, String> {
+    community::translate_message_text(&state.http, &text, &target_lang).await
+}
+
+#[tauri::command]
+fn schedule_local_message(
+    state: State<'_, AppState>,
+    channel_id: String,
+    channel_label: String,
+    content: String,
+    send_at_unix: i64,
+) -> Result<ScheduledMessageEntry, String> {
+    state
+        .cache
+        .schedule_message(&channel_id, &channel_label, &content, send_at_unix)
+}
+
+#[tauri::command]
+fn list_scheduled_messages(
+    state: State<'_, AppState>,
+) -> Result<Vec<ScheduledMessageEntry>, String> {
+    state.cache.list_scheduled_messages()
+}
+
+#[tauri::command]
+fn delete_scheduled_message(state: State<'_, AppState>, id: i64) -> Result<(), String> {
+    state.cache.delete_scheduled_message(id)
+}
+
+#[tauri::command]
+fn drain_due_scheduled_messages(
+    state: State<'_, AppState>,
+) -> Result<Vec<ScheduledMessageEntry>, String> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    state.cache.drain_due_scheduled_messages(now)
+}
+
+#[tauri::command]
+fn set_custom_activity(
+    gw: State<'_, GatewayManager>,
+    status: String,
+    activity_type: u8,
+    activity_name: String,
+    details: Option<String>,
+) {
+    gw.send_rich_activity(&status, activity_type, &activity_name, details.as_deref());
+}
+
+// --- Phase 6: Chat Exporter, Local Wrapped Stats, Portable Backup & Redacted Diagnostics ---
+
+#[tauri::command]
+async fn export_channel_archive(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    channel_id: String,
+    channel_title: String,
+    format: String,
+    include_media: bool,
+) -> Result<ExportResult, String> {
+    let dl_dir = app
+        .path()
+        .download_dir()
+        .or_else(|_| app.path().resolve("exports", BaseDirectory::AppData))
+        .map_err(|e| format!("Failed resolving export folder: {e}"))?;
+    exporter::export_channel_archive(
+        &state.http,
+        &state.cache,
+        &channel_id,
+        &channel_title,
+        &format,
+        include_media,
+        &dl_dir,
+    )
+    .await
+}
+
+#[tauri::command]
+fn get_local_wrapped_stats(state: State<'_, AppState>) -> Result<LocalWrappedStats, String> {
+    exporter::compute_wrapped_stats(&state.cache)
+}
+
+#[tauri::command]
+fn export_portable_backup(app: AppHandle, state: State<'_, AppState>) -> Result<String, String> {
+    let app_dir = app
+        .path()
+        .resolve("", BaseDirectory::AppData)
+        .map_err(|e| format!("Failed resolving AppData: {e}"))?;
+    exporter::export_portable_backup(&app_dir, &state.cache)
+}
+
+#[tauri::command]
+fn import_portable_backup(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    raw_json: String,
+) -> Result<usize, String> {
+    let app_dir = app
+        .path()
+        .resolve("", BaseDirectory::AppData)
+        .map_err(|e| format!("Failed resolving AppData: {e}"))?;
+    exporter::import_portable_backup(&app_dir, &state.cache, &raw_json)
+}
+
+#[tauri::command]
+fn get_redacted_debug_report(
+    state: State<'_, AppState>,
+    media_cache: State<'_, MediaCache>,
+    voice: State<'_, VoiceManager>,
+) -> Result<String, String> {
+    let db_stats = state.cache.get_stats()?;
+    let mc_stats = media_cache.stats();
+    let v_diag = voice.diagnostics();
+    let raw = format!(
+        "Discclient Diagnostics Report\n\
+OS: {} ({})\n\
+SQLite Cache: {} msgs, {} channels, {} guilds, {} bookmarks ({:.1} KB)\n\
+Media Disk Cache: {} files ({:.2} MB / {:.0} MB max)\n\
+Voice State: {} (ping={:?}ms, mode={:?}, codec={})\n",
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        db_stats.message_count,
+        db_stats.channel_count,
+        db_stats.guild_count,
+        db_stats.bookmark_count,
+        db_stats.db_size_bytes as f64 / 1024.0,
+        mc_stats.file_count,
+        mc_stats.total_bytes as f64 / (1024.0 * 1024.0),
+        mc_stats.max_bytes as f64 / (1024.0 * 1024.0),
+        v_diag.state,
+        v_diag.ping_ms,
+        v_diag.encryption_mode,
+        v_diag.codec,
+    );
+    Ok(exporter::redact_debug_report(&raw))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -2112,10 +2869,21 @@ pub fn run() {
                 .path()
                 .resolve("cache.db", BaseDirectory::AppData)
                 .expect("failed to resolve cache.db path");
+            let app_data_dir = cache_path
+                .parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| std::path::PathBuf::from("."));
             let cache_db = Arc::new(
                 CacheDb::open(cache_path).expect("failed to initialize SQLite cache.db"),
             );
             app.manage(AppState::new(cache_db));
+            app.manage(MediaCache::new(&app_data_dir, 512));
+            let desktop_state = DesktopState::new(&app_data_dir);
+            let saved_win_state = desktop_state.load_window_state();
+            app.manage(desktop_state);
+            if let Err(err) = desktop::setup_system_tray(app.handle()) {
+                eprintln!("[discclient::tray] system tray unavailable: {err}");
+            }
             cli::spawn_ipc_server(app.handle().clone());
 
             let main_config = app
@@ -2144,7 +2912,7 @@ pub fn run() {
                 builder = builder.user_agent(auth::USER_AGENT);
             }
 
-            builder
+            let main_win = builder
                 .on_page_load(move |_webview, payload| {
                     let url = payload.url();
                     let host = url.host_str().unwrap_or("");
@@ -2227,6 +2995,56 @@ pub fn run() {
                 })
                 .build()?;
 
+            // Restore persisted window geometry & hook close/minimize-to-tray + state saving.
+            if let Some(ws) = saved_win_state {
+                desktop::restore_window_geometry(app.handle(), &ws);
+            }
+            let win_handle = main_win.clone();
+            let app_for_win = app.handle().clone();
+            main_win.on_window_event(move |event| {
+                let dstate = app_for_win.state::<DesktopState>();
+                match event {
+                    tauri::WindowEvent::CloseRequested { api, .. } => {
+                        if let (Ok(sz), Ok(maximized)) =
+                            (win_handle.inner_size(), win_handle.is_maximized())
+                        {
+                            let pos = win_handle.outer_position().ok();
+                            dstate.save_window_state(WindowState {
+                                width: sz.width,
+                                height: sz.height,
+                                x: pos.map(|p| p.x),
+                                y: pos.map(|p| p.y),
+                                maximized,
+                            });
+                        }
+                        if dstate.close_to_tray.load(Ordering::Relaxed) {
+                            api.prevent_close();
+                            let _ = win_handle.hide();
+                        }
+                    }
+                    tauri::WindowEvent::Resized(sz) => {
+                        if dstate.minimize_to_tray.load(Ordering::Relaxed)
+                            && win_handle.is_minimized().unwrap_or(false)
+                        {
+                            let _ = win_handle.hide();
+                            return;
+                        }
+                        if sz.width >= 320 && sz.height >= 260 {
+                            let maximized = win_handle.is_maximized().unwrap_or(false);
+                            let pos = win_handle.outer_position().ok();
+                            dstate.save_window_state(WindowState {
+                                width: sz.width,
+                                height: sz.height,
+                                x: pos.map(|p| p.x),
+                                y: pos.map(|p| p.y),
+                                maximized,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            });
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -2280,6 +3098,10 @@ pub fn run() {
             leave_guild,
             set_dm_muted,
             send_desktop_notification,
+            set_tray_behavior,
+            update_tray_status,
+            take_pending_deep_link,
+            open_deep_link,
             load_client_settings,
             save_client_settings,
             clear_local_caches,
@@ -2343,6 +3165,62 @@ pub fn run() {
             connect_voicemod,
             disconnect_voicemod,
             get_voicemod_state,
+            get_media_cache_stats,
+            set_media_cache_limit,
+            clear_media_cache,
+            fetch_cached_media,
+            create_guild,
+            join_invite,
+            delete_guild,
+            modify_guild_member_voice,
+            update_guild_overview,
+            get_guild_roles_admin,
+            create_guild_role,
+            update_guild_role,
+            delete_guild_role,
+            reorder_guild_roles,
+            create_guild_channel,
+            update_guild_channel,
+            delete_guild_channel,
+            set_channel_overwrite,
+            delete_channel_overwrite,
+            reorder_guild_channels,
+            kick_guild_member,
+            ban_guild_member,
+            timeout_guild_member,
+            set_member_roles,
+            set_member_nickname,
+            get_guild_bans,
+            unban_guild_member,
+            get_guild_audit_logs,
+            get_guild_invites,
+            create_custom_invite,
+            revoke_invite,
+            create_guild_emoji,
+            rename_guild_emoji,
+            delete_guild_emoji,
+            delete_guild_sticker,
+            get_account_isolation_info,
+            list_external_plugins,
+            open_plugins_folder,
+            create_example_plugin,
+            create_poll,
+            vote_poll_answer,
+            get_forum_posts,
+            create_forum_post,
+            get_guild_scheduled_events,
+            toggle_event_rsvp,
+            translate_message_text,
+            schedule_local_message,
+            list_scheduled_messages,
+            delete_scheduled_message,
+            drain_due_scheduled_messages,
+            set_custom_activity,
+            export_channel_archive,
+            get_local_wrapped_stats,
+            export_portable_backup,
+            import_portable_backup,
+            get_redacted_debug_report,
             voicemod_select_voice,
             voicemod_play_sound,
             voicemod_stop_all_sounds,

@@ -60,6 +60,8 @@ interface ServerRailProps {
     muteSeconds?: number | null,
     folderName?: string | null
   ) => void;
+  onOpenCreateServer?: () => void;
+  onOpenServerSettings?: (guildId: string) => void;
   onNotify: (msg: string) => void;
 }
 
@@ -196,6 +198,8 @@ export const ServerRail = memo(function ServerRail({
   onMarkGuildRead,
   onMarkFolderRead,
   onMuteFolder,
+  onOpenCreateServer,
+  onOpenServerSettings,
   onNotify,
 }: ServerRailProps) {
   const [expandedFolders, setExpandedFolders] = useState<
@@ -1015,6 +1019,20 @@ export const ServerRail = memo(function ServerRail({
             );
           })
         )}
+
+        {onOpenCreateServer && (
+          <div className="rail-item-wrap">
+            <button
+              type="button"
+              className="rail-btn rail-add-btn"
+              onClick={onOpenCreateServer}
+              title="Add or Join a Server"
+              aria-label="Add or Join a Server"
+            >
+              +
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Full Discord-Style Server & Folder Right-Click Context Menu (Screenshot 2) */}
@@ -1060,6 +1078,19 @@ export const ServerRail = memo(function ServerRail({
                 >
                   Invite to Server
                 </button>
+                {onOpenServerSettings && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="ctx-item"
+                    onClick={() => {
+                      onOpenServerSettings(g.id);
+                      setCtxMenu(null);
+                    }}
+                  >
+                    Server Settings
+                  </button>
+                )}
                 {showBrowserTabs && (
                   <button
                     type="button"

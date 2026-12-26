@@ -257,6 +257,16 @@ impl CacheDb {
                 site_name TEXT,
                 fetched_at INTEGER NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS scheduled_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                channel_id TEXT NOT NULL,
+                channel_label TEXT NOT NULL,
+                content TEXT NOT NULL,
+                send_at_unix INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_scheduled_due
+                ON scheduled_messages(send_at_unix ASC);
             "#,
         )
         .map_err(|e| format!("Failed to initialize SQLite schema: {e}"))?;
@@ -1153,6 +1163,138 @@ impl CacheDb {
         tx.commit()
             .map_err(|e| format!("Commit clear cache tx failed: {e}"))
     }
+
+    pub fn schedule_message(
+        &self,
+        channel_id: &str,
+        channel_label: &str,
+        content: &str,
+        send_at_unix: i64,
+    ) -> Result<crate::community::ScheduledMessageEntry, String> {
+        let conn = self.conn.lock().map_err(|_| "Cache DB mutex poisoned")?;
+        conn.execute(
+            "INSERT INTO scheduled_messages (channel_id, channel_label, content, send_at_unix)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![channel_id, channel_label, content, send_at_unix],
+        )
+        .map_err(|e| format!("Failed scheduling message: {e}"))?;
+        let id = conn.last_insert_rowid();
+        Ok(crate::community::ScheduledMessageEntry {
+            id,
+            channel_id: channel_id.to_string(),
+            channel_label: channel_label.to_string(),
+            content: content.to_string(),
+            send_at_unix,
+        })
+    }
+
+    pub fn list_scheduled_messages(
+        &self,
+    ) -> Result<Vec<crate::community::ScheduledMessageEntry>, String> {
+        let conn = self.conn.lock().map_err(|_| "Cache DB mutex poisoned")?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, channel_id, channel_label, content, send_at_unix
+                 FROM scheduled_messages ORDER BY send_at_unix ASC",
+            )
+            .map_err(|e| format!("Prepare list_scheduled_messages failed: {e}"))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(crate::community::ScheduledMessageEntry {
+                    id: row.get(0)?,
+                    channel_id: row.get(1)?,
+                    channel_label: row.get(2)?,
+                    content: row.get(3)?,
+                    send_at_unix: row.get(4)?,
+                })
+            })
+            .map_err(|e| format!("Query list_scheduled_messages failed: {e}"))?;
+        let mut out = Vec::new();
+        for r in rows.flatten() {
+            out.push(r);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_scheduled_message(&self, id: i64) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|_| "Cache DB mutex poisoned")?;
+        conn.execute("DELETE FROM scheduled_messages WHERE id = ?1", params![id])
+            .map_err(|e| format!("Failed deleting scheduled message: {e}"))?;
+        Ok(())
+    }
+
+    pub fn drain_due_scheduled_messages(
+        &self,
+        now_unix: i64,
+    ) -> Result<Vec<crate::community::ScheduledMessageEntry>, String> {
+        let mut conn = self.conn.lock().map_err(|_| "Cache DB mutex poisoned")?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("Start drain_due tx failed: {e}"))?;
+        let mut due = Vec::new();
+        {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT id, channel_id, channel_label, content, send_at_unix
+                     FROM scheduled_messages WHERE send_at_unix <= ?1 ORDER BY send_at_unix ASC",
+                )
+                .map_err(|e| format!("Prepare drain_due failed: {e}"))?;
+            let rows = stmt
+                .query_map(params![now_unix], |row| {
+                    Ok(crate::community::ScheduledMessageEntry {
+                        id: row.get(0)?,
+                        channel_id: row.get(1)?,
+                        channel_label: row.get(2)?,
+                        content: row.get(3)?,
+                        send_at_unix: row.get(4)?,
+                    })
+                })
+                .map_err(|e| format!("Query drain_due failed: {e}"))?;
+            for r in rows.flatten() {
+                due.push(r);
+            }
+        }
+        for item in &due {
+            let _ = tx.execute(
+                "DELETE FROM scheduled_messages WHERE id = ?1",
+                params![item.id],
+            );
+        }
+        tx.commit()
+            .map_err(|e| format!("Commit drain_due tx failed: {e}"))?;
+        Ok(due)
+    }
+
+    pub fn sample_messages_for_analytics(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<(String, String, String)>, String> {
+        let conn = self.conn.lock().map_err(|_| "Cache DB mutex poisoned")?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT COALESCE(c.name, m.channel_id), m.content, m.timestamp
+                 FROM messages m
+                 LEFT JOIN channels c ON c.id = m.channel_id
+                 WHERE m.deleted_locally = 0
+                 ORDER BY m.id_num DESC
+                 LIMIT ?1",
+            )
+            .map_err(|e| format!("Prepare analytics query failed: {e}"))?;
+        let rows = stmt
+            .query_map(params![limit as i64], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|e| format!("Query analytics failed: {e}"))?;
+        let mut out = Vec::new();
+        for r in rows.flatten() {
+            out.push(r);
+        }
+        Ok(out)
+    }
 }
 
 #[cfg(test)]
@@ -1303,6 +1445,9 @@ mod tests {
             id: "111".to_string(),
             name: "Dev Server".to_string(),
             icon_url: None,
+            owner_id: None,
+            my_role_ids: Vec::new(),
+            everyone_permissions: None,
             channels: vec![ChannelSummary {
                 id: "222222222222222222".to_string(),
                 guild_id: Some("111".to_string()),
@@ -1313,6 +1458,7 @@ mod tests {
                 topic: None,
                 can_view: true,
                 last_message_id: None,
+                permission_overwrites: Vec::new(),
             }],
             emojis: Vec::new(),
             roles: Vec::new(),
@@ -1347,5 +1493,26 @@ mod tests {
             db.resolve_cli_target("999999999999999999").unwrap().id,
             "999999999999999999"
         );
+    }
+
+    #[test]
+    fn persists_and_drains_due_scheduled_messages() {
+        let db = CacheDb::open_in_memory().unwrap();
+        let a = db
+            .schedule_message("100", "#general", "Due now", 1_000)
+            .unwrap();
+        let b = db
+            .schedule_message("100", "#general", "Later", 2_000)
+            .unwrap();
+        assert_eq!(db.list_scheduled_messages().unwrap().len(), 2);
+
+        let due = db.drain_due_scheduled_messages(1_500).unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].id, a.id);
+        assert_eq!(due[0].content, "Due now");
+
+        let remaining = db.list_scheduled_messages().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, b.id);
     }
 }

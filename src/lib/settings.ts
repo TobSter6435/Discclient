@@ -121,11 +121,20 @@ export interface KeybindPrefs {
   closeTab: string;
   markAllRead: string;
   searchChat: string;
+  toggleMute: string;
+  toggleDeafen: string;
+  commandPalette: string;
+  shortcutSheet: string;
 }
 
 export interface AdvancedPrefs {
   developerMode: boolean;
   developerCliEnabled: boolean;
+  mediaCacheMaxMb: number;
+  autoLowPowerOnBlur: boolean;
+  minimizeToTray: boolean;
+  closeToTray: boolean;
+  spellcheck: boolean;
 }
 
 export interface ChatFilterPrefs {
@@ -178,6 +187,7 @@ export interface ClientSettings {
   chatFilters: ChatFilterPrefs;
   voiceVideo: VoiceVideoPrefs;
   plugins: Record<PluginId, boolean>;
+  externalPlugins: Record<string, boolean>;
 }
 
 export interface ThemePreset {
@@ -331,10 +341,19 @@ export const DEFAULT_SETTINGS: ClientSettings = {
     closeTab: "Ctrl+W",
     markAllRead: "Shift+Esc",
     searchChat: "Ctrl+F",
+    toggleMute: "Ctrl+Shift+M",
+    toggleDeafen: "Ctrl+Shift+D",
+    commandPalette: "Ctrl+Shift+P",
+    shortcutSheet: "Ctrl+/",
   },
   advanced: {
     developerMode: true,
     developerCliEnabled: false,
+    mediaCacheMaxMb: 512,
+    autoLowPowerOnBlur: true,
+    minimizeToTray: false,
+    closeToTray: false,
+    spellcheck: true,
   },
   chatFilters: {
     highlightKeywords: [],
@@ -368,6 +387,7 @@ export const DEFAULT_SETTINGS: ClientSettings = {
     userVolumes: {},
   },
   plugins: buildDefaultPluginMap(),
+  externalPlugins: {},
 };
 
 export function mergeClientSettings(raw: unknown): ClientSettings {
@@ -432,6 +452,7 @@ export function mergeClientSettings(raw: unknown): ClientSettings {
       },
     },
     plugins: { ...base.plugins, ...(obj.plugins ?? {}) },
+    externalPlugins: { ...(obj.externalPlugins ?? {}) },
   };
 }
 

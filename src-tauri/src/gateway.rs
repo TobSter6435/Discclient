@@ -214,6 +214,41 @@ impl GatewayManager {
         }
     }
 
+    pub fn send_rich_activity(
+        &self,
+        status: &str,
+        activity_type: u8,
+        activity_name: &str,
+        details: Option<&str>,
+    ) {
+        let mut activities = Vec::new();
+        let trimmed = activity_name.trim();
+        if !trimmed.is_empty() {
+            let mut act = serde_json::json!({
+                "name": trimmed,
+                "type": activity_type,
+            });
+            if let Some(d) = details.map(str::trim).filter(|s| !s.is_empty()) {
+                act["details"] = serde_json::json!(d);
+            }
+            activities.push(act);
+        }
+        let payload = serde_json::json!({
+            "op": 3,
+            "d": {
+                "since": if status == "idle" { 1 } else { 0 },
+                "activities": activities,
+                "status": status,
+                "afk": status == "idle",
+            }
+        });
+        if let Ok(guard) = self.outbound_tx.lock() {
+            if let Some(tx) = guard.as_ref() {
+                let _ = tx.send(payload.to_string());
+            }
+        }
+    }
+
     /// Sends Gateway op 4 (`VOICE_STATE_UPDATE`) to join, update, or leave a voice channel or DM call.
     pub fn send_voice_state_update(
         &self,

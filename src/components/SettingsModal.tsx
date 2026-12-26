@@ -10,19 +10,30 @@ import {
   AuthSessionInfo,
   CacheStats,
   DiscordUser,
+  ExternalPluginInfo,
   LocalProfileOverride,
+  MediaCacheStats,
   ProfileOverridesMap,
   UserConnection,
   clearLocalCaches,
+  clearMediaCache,
   clearMessageLogs,
+  createExamplePlugin,
   displayNameOf,
+  exportPortableBackup,
   formatError,
   getAccountDetails,
   getAuthSessions,
   getCacheStats,
+  getMediaCacheStats,
+  getRedactedDebugReport,
   getUserConnections,
   handleOf,
+  importPortableBackup,
+  listExternalPlugins,
+  openPluginsFolder,
   revokeAuthSession,
+  setMediaCacheLimit,
   updateOwnStatus,
   updatePrivacySettings,
 } from "../lib/api";
@@ -39,6 +50,7 @@ import {
   buildDefaultPluginMap,
   buildVanillaPluginMap,
 } from "../plugins/registry";
+import { pluginRuntime } from "../plugins/sdk";
 import { VoiceSettings } from "./VoiceSettings";
 import {
   IconBell,
@@ -193,6 +205,26 @@ const KEYBIND_LABELS: ReadonlyArray<{
     label: "Search Current Chat",
     desc: "Focus message search in the open channel or DM.",
   },
+  {
+    key: "toggleMute",
+    label: "Toggle Voice Mute",
+    desc: "Mute or unmute your microphone during a call.",
+  },
+  {
+    key: "toggleDeafen",
+    label: "Toggle Voice Deafen",
+    desc: "Deafen or undeafen call audio.",
+  },
+  {
+    key: "commandPalette",
+    label: "Global Command Palette",
+    desc: "Open the fuzzy command palette (Ctrl+Shift+P).",
+  },
+  {
+    key: "shortcutSheet",
+    label: "Keyboard Shortcut Cheat Sheet",
+    desc: "Open the searchable list of all shortcuts (Ctrl+/).",
+  },
 ];
 
 export function SettingsModal({
@@ -254,8 +286,34 @@ export function SettingsModal({
 
   // Advanced state
   const [clearingCache, setClearingCache] = useState(false);
+  const [clearingMediaCache, setClearingMediaCache] = useState(false);
   const [clearingLogs, setClearingLogs] = useState(false);
   const [cacheStats, setCacheStats] = useState<CacheStats | null>(null);
+  const [mediaCacheStats, setMediaCacheStats] = useState<MediaCacheStats | null>(
+    null
+  );
+  const [externalPlugins, setExternalPlugins] = useState<ExternalPluginInfo[]>([]);
+  const [extPluginErrors, setExtPluginErrors] = useState<Map<string, string>>(
+    () => new Map()
+  );
+
+  async function refreshExternalPlugins(enabledMap = settings.externalPlugins) {
+    try {
+      const list = await listExternalPlugins();
+      setExternalPlugins(list);
+      const errs = pluginRuntime.reloadAll(list, enabledMap);
+      setExtPluginErrors(errs);
+    } catch (err) {
+      onNotify(formatError(err));
+    }
+  }
+
+  useEffect(() => {
+    if (tab === "plugins") {
+      void refreshExternalPlugins();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tab]);
 
   useEffect(() => {
     if (tab !== "advanced") return;
@@ -265,10 +323,29 @@ export function SettingsModal({
         if (!cancelled) setCacheStats(st);
       })
       .catch(() => {});
+    void getMediaCacheStats()
+      .then((st) => {
+        if (!cancelled) setMediaCacheStats(st);
+      })
+      .catch(() => {});
     return () => {
       cancelled = true;
     };
   }, [tab]);
+
+  async function handleClearMediaCache() {
+    if (clearingMediaCache) return;
+    setClearingMediaCache(true);
+    try {
+      const next = await clearMediaCache();
+      setMediaCacheStats(next);
+      onNotify("Cleared local media disk cache");
+    } catch (err) {
+      onNotify(formatError(err));
+    } finally {
+      setClearingMediaCache(false);
+    }
+  }
 
   async function handleClearMessageLogs() {
     if (clearingLogs) return;
@@ -919,6 +996,117 @@ export function SettingsModal({
                     })}
                   </div>
 
+                  {/* External Drop-In JavaScript Plugins (AppData/plugins/) */}
+                  <section className="settings-card">
+                    <div className="settings-card-header">
+                      <h3 className="settings-card-title">
+                        Drop-In Plugins (AppData/plugins/)
+                      </h3>
+                      <div className="admin-inline-row">
+                        <button
+                          type="button"
+                          className="btn-subtle btn-compact"
+                          onClick={() =>
+                            void openPluginsFolder()
+                              .then((p) => onNotify(`Opened ${p}`))
+                              .catch((e) => onNotify(formatError(e)))
+                          }
+                        >
+                          Open Plugins Folder
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-subtle btn-compact"
+                          onClick={() =>
+                            void createExamplePlugin()
+                              .then(() => {
+                                onNotify("Created hello-world.js starter plugin!");
+                                return refreshExternalPlugins();
+                              })
+                              .catch((e) => onNotify(formatError(e)))
+                          }
+                        >
+                          Create Example Plugin
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-cta btn-compact"
+                          onClick={() =>
+                            void refreshExternalPlugins().then(() =>
+                              onNotify("Reloaded all drop-in plugins")
+                            )
+                          }
+                        >
+                          Reload All Plugins
+                        </button>
+                      </div>
+                    </div>
+
+                    {externalPlugins.length === 0 ? (
+                      <p className="settings-card-desc">
+                        No external <code>.js</code> plugins found yet. Click{" "}
+                        <strong>Create Example Plugin</strong> to generate a commented{" "}
+                        <code>hello-world.js</code> template using{" "}
+                        <code>window.DiscclientAPI</code>.
+                      </p>
+                    ) : (
+                      <div className="settings-list">
+                        {externalPlugins.map((ext) => {
+                          const enabled = Boolean(settings.externalPlugins[ext.id]);
+                          const errMsg = extPluginErrors.get(ext.id) ?? null;
+                          return (
+                            <div key={ext.id} className="settings-list-row">
+                              <div className="settings-list-meta">
+                                <strong>
+                                  {ext.name} <small>v{ext.version} · by {ext.author}</small>
+                                </strong>
+                                <span>{ext.description}</span>
+                                {ext.capabilities.length > 0 && (
+                                  <div className="admin-inline-row" style={{ marginTop: 4 }}>
+                                    {ext.capabilities.map((cap) => (
+                                      <span
+                                        key={cap}
+                                        className="scope-badge scope-badge-local"
+                                      >
+                                        {cap}
+                                      </span>
+                                    ))}
+                                  </div>
+                                )}
+                                {errMsg && (
+                                  <span className="voice-err-text">
+                                    Plugin error caught: {errMsg}
+                                  </span>
+                                )}
+                              </div>
+                              <button
+                                type="button"
+                                role="switch"
+                                aria-checked={enabled}
+                                className={
+                                  enabled ? "switch-pill switch-pill-on" : "switch-pill"
+                                }
+                                onClick={() => {
+                                  const nextMap = {
+                                    ...settings.externalPlugins,
+                                    [ext.id]: !enabled,
+                                  };
+                                  onChangeSettings({
+                                    ...settings,
+                                    externalPlugins: nextMap,
+                                  });
+                                  void refreshExternalPlugins(nextMap);
+                                }}
+                              >
+                                <span className="switch-thumb" />
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </section>
+
                   {isPluginOn(settings, "keyword_highlights") && (
                     <section className="settings-card">
                       <h3 className="settings-card-title">
@@ -1345,6 +1533,17 @@ export function SettingsModal({
                       }
                     />
                     <SettingsSwitch
+                      label="Enable Native Spellchecker"
+                      description="Highlight misspelled words inside the message composer."
+                      checked={settings.advanced.spellcheck}
+                      onChange={(spellcheck) =>
+                        onChangeSettings({
+                          ...settings,
+                          advanced: { ...settings.advanced, spellcheck },
+                        })
+                      }
+                    />
+                    <SettingsSwitch
                       label="Auto-Compress Oversized Images (>10 MB)"
                       description="Automatically downscales large screenshots/images to WebP under Discord's non-Nitro upload limit."
                       checked={settings.textMedia.autoCompressImages}
@@ -1585,6 +1784,101 @@ export function SettingsModal({
                         togglePlugin("performance_hud", enabled)
                       }
                     />
+                    <SettingsSwitch
+                      label="Auto Low-Power Mode (When Unfocused)"
+                      description="Pauses animated avatars, shimmers, and UI transitions whenever Discclient loses window focus to keep idle CPU near 0%."
+                      checked={settings.advanced.autoLowPowerOnBlur}
+                      onChange={(autoLowPowerOnBlur) =>
+                        onChangeSettings({
+                          ...settings,
+                          advanced: {
+                            ...settings.advanced,
+                            autoLowPowerOnBlur,
+                          },
+                        })
+                      }
+                    />
+                    <SettingsSwitch
+                      label="Minimize to System Tray"
+                      description="Hides Discclient to the OS tray icon when minimized."
+                      checked={settings.advanced.minimizeToTray}
+                      onChange={(minimizeToTray) =>
+                        onChangeSettings({
+                          ...settings,
+                          advanced: { ...settings.advanced, minimizeToTray },
+                        })
+                      }
+                    />
+                    <SettingsSwitch
+                      label="Close Button Hides to System Tray"
+                      description="Closing the main window keeps Discclient running in the tray (use Quit from the tray menu to exit)."
+                      checked={settings.advanced.closeToTray}
+                      onChange={(closeToTray) =>
+                        onChangeSettings({
+                          ...settings,
+                          advanced: { ...settings.advanced, closeToTray },
+                        })
+                      }
+                    />
+                  </section>
+
+                  {/* Rust LRU Media Disk Cache */}
+                  <section className="settings-card">
+                    <div className="settings-card-header">
+                      <h3 className="settings-card-title">
+                        Media Disk Cache (LRU)
+                      </h3>
+                      {mediaCacheStats && (
+                        <span className="scope-badge scope-badge-local">
+                          {(mediaCacheStats.total_bytes / (1024 * 1024)).toFixed(1)} MB
+                          {" · "}
+                          {mediaCacheStats.file_count} files
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="voice-slider-row">
+                      <span>Max Disk Cache Limit</span>
+                      <span className="voice-mono">
+                        {settings.advanced.mediaCacheMaxMb >= 1024
+                          ? `${(settings.advanced.mediaCacheMaxMb / 1024).toFixed(1)} GB`
+                          : `${settings.advanced.mediaCacheMaxMb} MB`}
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={250}
+                      max={5120}
+                      step={50}
+                      value={settings.advanced.mediaCacheMaxMb}
+                      onChange={(e) => {
+                        const mediaCacheMaxMb = Number(e.target.value);
+                        onChangeSettings({
+                          ...settings,
+                          advanced: { ...settings.advanced, mediaCacheMaxMb },
+                        });
+                        void setMediaCacheLimit(mediaCacheMaxMb)
+                          .then(setMediaCacheStats)
+                          .catch(() => {});
+                      }}
+                    />
+
+                    <div className="settings-list-row">
+                      <div className="settings-list-meta">
+                        <strong>Clear Media Disk Cache</strong>
+                        <span>
+                          Removes cached avatars, server icons, stickers, and image thumbnails from disk (`AppData/media_cache`).
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        className="btn-subtle btn-compact"
+                        disabled={clearingMediaCache}
+                        onClick={() => void handleClearMediaCache()}
+                      >
+                        {clearingMediaCache ? "Clearing…" : "Clear Media Cache"}
+                      </button>
+                    </div>
                   </section>
 
                   {/* SQLite Cache Stats & Maintenance */}
@@ -1690,6 +1984,95 @@ export function SettingsModal({
                           </button>
                         </div>
                       ))}
+                    </div>
+                  </section>
+
+                  {/* Phase 6: 1-Click Portable Backup/Restore & Redacted Diagnostics */}
+                  <section className="settings-card">
+                    <div className="settings-card-header">
+                      <h3 className="settings-card-title">
+                        Portable Backup &amp; Redacted Diagnostics
+                      </h3>
+                    </div>
+
+                    <div className="settings-list-row">
+                      <div className="settings-list-meta">
+                        <strong>Settings, Theme &amp; Bookmarks Backup</strong>
+                        <span>
+                          Export or restore a single JSON bundle containing settings, themes, profile overrides, and bookmarks.
+                        </span>
+                      </div>
+                      <div className="admin-inline-row">
+                        <button
+                          type="button"
+                          className="btn-subtle btn-compact"
+                          onClick={() =>
+                            void exportPortableBackup()
+                              .then((json) => {
+                                const blob = new Blob([json], {
+                                  type: "application/json",
+                                });
+                                const url = URL.createObjectURL(blob);
+                                const a = document.createElement("a");
+                                a.href = url;
+                                a.download = `discclient-backup-${Date.now()}.json`;
+                                a.click();
+                                URL.revokeObjectURL(url);
+                                onNotify("Exported Discclient portable backup!");
+                              })
+                              .catch((e) => onNotify(formatError(e)))
+                          }
+                        >
+                          Export Backup
+                        </button>
+                        <label className="btn-subtle btn-compact" style={{ cursor: "pointer" }}>
+                          Import Backup
+                          <input
+                            type="file"
+                            accept="application/json"
+                            hidden
+                            onChange={(e) => {
+                              const file = e.target.files?.[0];
+                              if (!file) return;
+                              const reader = new FileReader();
+                              reader.onload = () => {
+                                if (typeof reader.result !== "string") return;
+                                void importPortableBackup(reader.result)
+                                  .then((n) =>
+                                    onNotify(
+                                      `Restored ${n} items from backup — restart or reload to apply all settings`
+                                    )
+                                  )
+                                  .catch((err) => onNotify(formatError(err)));
+                              };
+                              reader.readAsText(file);
+                            }}
+                          />
+                        </label>
+                      </div>
+                    </div>
+
+                    <div className="settings-list-row">
+                      <div className="settings-list-meta">
+                        <strong>Diagnostics &amp; Health Report</strong>
+                        <span>
+                          Copies OS, SQLite cache, Media Disk Cache, and Voice diagnostics with all tokens &amp; emails stripped.
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        className="btn-cta btn-compact"
+                        onClick={() =>
+                          void getRedactedDebugReport()
+                            .then((report) => {
+                              void navigator.clipboard?.writeText(report);
+                              onNotify("Copied redacted debug report to clipboard!");
+                            })
+                            .catch((e) => onNotify(formatError(e)))
+                        }
+                      >
+                        Copy Redacted Debug Report
+                      </button>
                     </div>
                   </section>
                 </div>

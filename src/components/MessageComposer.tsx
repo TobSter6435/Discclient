@@ -185,6 +185,7 @@ type AutocompleteMode =
   | { kind: "slash"; query: string; start: number }
   | { kind: "emoji"; query: string; start: number }
   | { kind: "mention"; query: string; start: number }
+  | { kind: "channel"; query: string; start: number }
   | null;
 
 type ActivePopover = "emoji" | "gif" | "sticker" | null;
@@ -307,6 +308,12 @@ function detectAutocomplete(text: string, cursor: number): AutocompleteMode {
   if (mentionMatch) {
     const query = mentionMatch[1].toLowerCase();
     return { kind: "mention", query, start: cursor - query.length - 1 };
+  }
+
+  const channelMatch = before.match(/(?:^|\s)#([a-zA-Z0-9_-]{0,32})$/);
+  if (channelMatch) {
+    const query = channelMatch[1].toLowerCase();
+    return { kind: "channel", query, start: cursor - query.length - 1 };
   }
 
   return null;
@@ -1678,6 +1685,27 @@ export const MessageComposer = memo(function MessageComposer({
       return [...customMatches, ...unicodeMatches].slice(0, 10);
     }
 
+    if (autocomplete.kind === "channel") {
+      const q = autocomplete.query;
+      const entries: AcEntry[] = [];
+      for (const [id, name] of renderCtx.channelLookup?.entries() ?? []) {
+        if (!q || name.toLowerCase().includes(q)) {
+          entries.push({
+            key: `ch-${id}`,
+            group: "Channels",
+            label: `#${name}`,
+            sub: "Channel",
+            insert: `<#${id}> `,
+            iconUrl: null,
+            emojiChar: "#",
+            colorDot: null,
+          });
+        }
+        if (entries.length >= 10) break;
+      }
+      return entries;
+    }
+
     // @mention autocomplete: Users + Server Roles + @everyone/@here
     const q = autocomplete.query;
     const users: AcEntry[] = mentionCandidates
@@ -2709,12 +2737,18 @@ export const MessageComposer = memo(function MessageComposer({
           ref={textareaRef}
           className="composer-input"
           rows={1}
+          spellCheck={settings.advanced.spellcheck}
           value={draft}
           onChange={(e) => {
             const val = e.target.value;
             onDraftChange(val);
             maybeBroadcastTyping(val);
-            if (val.startsWith("/") || val.includes("@") || val.includes(":")) {
+            if (
+              val.startsWith("/") ||
+              val.includes("@") ||
+              val.includes(":") ||
+              val.includes("#")
+            ) {
               setCursorPos(e.target.selectionStart ?? val.length);
             }
             if (selection !== null) setSelection(null);

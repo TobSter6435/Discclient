@@ -6,12 +6,21 @@ import {
   UserActivity,
   UserProfile,
   UserSummary,
+  banGuildMember,
   displayNameOf,
   formatError,
   getUserProfile,
   handleOf,
+  kickGuildMember,
+  setMemberNickname,
   snowflakeCreatedAt,
+  timeoutGuildMember,
 } from "../lib/api";
+import {
+  PERM,
+  computeGuildPermissions,
+  hasPerm,
+} from "../utils/permissions";
 import { resolveEffectiveUser } from "../lib/settings";
 import { renderMessageContent } from "./ChatView";
 import { IconPin } from "./Icons";
@@ -653,6 +662,16 @@ export function UserContextMenu({
   const isSelf = user?.id === currentUserId;
   const isFriend = relationship?.kind === 1;
   const dmId = menu.dmChannelId ?? null;
+  const activeGuild = menu.guildId
+    ? guilds.find((g) => g.id === menu.guildId) ?? null
+    : null;
+  const modPerms = activeGuild
+    ? computeGuildPermissions(activeGuild, currentUserId)
+    : 0n;
+  const canKick = !isSelf && Boolean(activeGuild && user) && hasPerm(modPerms, PERM.KICK_MEMBERS);
+  const canBan = !isSelf && Boolean(activeGuild && user) && hasPerm(modPerms, PERM.BAN_MEMBERS);
+  const canTimeout = !isSelf && Boolean(activeGuild && user) && hasPerm(modPerms, PERM.MODERATE_MEMBERS);
+  const canNick = Boolean(activeGuild && user) && hasPerm(modPerms, PERM.MANAGE_NICKNAMES);
   const effectiveChannelId = dmId ?? menu.channelId ?? null;
 
   const menuHeight = dmId ? 520 : 410;
@@ -1021,6 +1040,98 @@ export function UserContextMenu({
           >
             {isFavoriteDm ? "Remove from Favorites" : "Add to Favorites"}
           </button>
+        </>
+      )}
+
+      {/* Server Moderation Actions (Permission-Gated) */}
+      {activeGuild && user && (canNick || canTimeout || canKick || canBan) && (
+        <>
+          <div className="ctx-divider" />
+          {canNick && (
+            <button
+              type="button"
+              role="menuitem"
+              className="ctx-item"
+              onClick={() => {
+                const next = window.prompt(
+                  `Change server nickname for ${displayNameOf(user)} (leave empty to reset):`,
+                  ""
+                );
+                if (next !== null) {
+                  void setMemberNickname(activeGuild.id, user.id, next.trim() || null)
+                    .then(() => onNotify?.("Updated member nickname"))
+                    .catch((e) => onNotify?.(formatError(e)));
+                }
+                onClose();
+              }}
+            >
+              Change Nickname
+            </button>
+          )}
+          {canTimeout && (
+            <button
+              type="button"
+              role="menuitem"
+              className="ctx-item ctx-item-danger"
+              onClick={() => {
+                const pick = window.prompt(
+                  `Timeout ${displayNameOf(user)} — enter seconds (60, 300, 600, 3600, 86400, 604800) or 0 to clear:`,
+                  "300"
+                );
+                if (pick !== null) {
+                  const secs = Number(pick);
+                  void timeoutGuildMember(
+                    activeGuild.id,
+                    user.id,
+                    Number.isFinite(secs) && secs > 0 ? secs : null
+                  )
+                    .then(() =>
+                      onNotify?.(
+                        secs > 0 ? `Timed out ${displayNameOf(user)}` : "Cleared timeout"
+                      )
+                    )
+                    .catch((e) => onNotify?.(formatError(e)));
+                }
+                onClose();
+              }}
+            >
+              Timeout Member…
+            </button>
+          )}
+          {canKick && (
+            <button
+              type="button"
+              role="menuitem"
+              className="ctx-item ctx-item-danger"
+              onClick={() => {
+                if (window.confirm(`Kick ${displayNameOf(user)} from ${activeGuild.name}?`)) {
+                  void kickGuildMember(activeGuild.id, user.id)
+                    .then(() => onNotify?.(`Kicked ${displayNameOf(user)}`))
+                    .catch((e) => onNotify?.(formatError(e)));
+                }
+                onClose();
+              }}
+            >
+              Kick {displayNameOf(user)}
+            </button>
+          )}
+          {canBan && (
+            <button
+              type="button"
+              role="menuitem"
+              className="ctx-item ctx-item-danger"
+              onClick={() => {
+                if (window.confirm(`Ban ${displayNameOf(user)} from ${activeGuild.name}?`)) {
+                  void banGuildMember(activeGuild.id, user.id, 3600)
+                    .then(() => onNotify?.(`Banned ${displayNameOf(user)}`))
+                    .catch((e) => onNotify?.(formatError(e)));
+                }
+                onClose();
+              }}
+            >
+              Ban {displayNameOf(user)}
+            </button>
+          )}
         </>
       )}
 

@@ -466,6 +466,21 @@ export function MediaLightbox({
     setIndex((i) => (i + 1) % items.length);
   }, [items.length, resetView]);
 
+  // Preload adjacent gallery images in background for 0ms arrow-key switching.
+  useEffect(() => {
+    if (items.length <= 1) return;
+    const prevItem = items[(index - 1 + items.length) % items.length];
+    const nextItem = items[(index + 1) % items.length];
+    const urls = new Set<string>();
+    if (prevItem?.url) urls.add(prevItem.url);
+    if (nextItem?.url) urls.add(nextItem.url);
+    urls.forEach((url) => {
+      const img = new Image();
+      img.decoding = "async";
+      img.src = url;
+    });
+  }, [index, items]);
+
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
       if (e.key === "Escape") {

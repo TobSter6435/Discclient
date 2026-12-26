@@ -2,36 +2,43 @@
 
 A clean, minimal, ultra-fast, zero-telemetry Discord desktop client built with **React**, **TypeScript**, **Rust**, and **Tauri v2**.
 
-> **Status:** `v0.4.0` — Full native Rust Voice Engine (Voice Gateway v8 + **DAVE v1 E2EE** + **RNNoise** + Studio Clean Mic Boost), zero-API-key **Voicemod Tuna** & local Soundboard, Native Wayland Screensharing + Multi-Popout Windows, built-in **OneNote-style Interactive Whiteboard**, interactive Bot Message Components & Server Slash Commands, backed by an embedded SQLite (`WAL` + `FTS5`) 0ms cache engine.
+> **Status:** `v0.5.0` — Complete, self-sufficient power-user Discord replacement: Native Rust Voice Engine (**DAVE v1 E2EE** + **RNNoise** + Studio Clean Mic Boost), Voicemod Tuna Soundboard, Native Wayland Screenshare + Multi-Popouts + **OneNote-style Whiteboard**, Full **Permissions & Server Admin Suite** (Roles, Channels, Overwrites, Voice Moderation, Bans, Audit Log, Invites), **Drop-In JS Plugin SDK**, **Polls / Forums / Events / Scheduler / Translator**, **LRU Media Disk Cache**, **System Tray & Deep Links**, **Chat Exporter (HTML/MD/JSON)**, **Offline Wrapped Stats**, and **Global Command Palette (`Ctrl+Shift+P`)**.
 
 ## Highlights
 
 - **Zero Client Telemetry:** No analytics, tracking, or background bloat. Credentials stay strictly inside Rust (`AppData` `0600` + OS keyring mirror) and are never exposed to the WebView frontend.
-- **Native Rust Voice Engine + DAVE v1 E2EE (`voice.rs`):**
-  - Connects to Discord Voice Gateway **v8** with modern AEAD RTP transport (`aead_xchacha20_poly1305_rtpsize` / `aead_aes256_gcm_rtpsize`) and **Discord DAVE v1 End-to-End Encryption (OpenMLS via `davey`)**.
-  - Ultra-low-latency `cpal` + Opus 48 kHz audio pipeline with hot-swappable devices, built-in **RNNoise (`nnnoiseless`)** local noise suppression, adaptive VAD / Push-to-Talk, **Live Mic Test** loopback, **Studio Clean Mic Boost (`0 dB` to `+18 dB`)**, and **0%–400% Clean Per-User Volume Boost** (fast-attack compressor + soft-knee peak limiter running *after* RNNoise so quiet mics get loud without clipping).
-  - Non-blocking call navigation: freely browse servers, channels, DMs, tabs, and `Ctrl+K` while staying in call, with a pinned **Voice Connection Bar** and floating bottom-right **Mini Call Pill**.
-- **Built-In Soundboard & Voicemod Tuna (`soundboard` + `voicemod.rs`):**
-  - Search and play **500,000+ community sounds** straight from Voicemod Tuna with zero API keys or logins, with 1-click save to your local soundboard (`AppData/soundboard/`).
-  - Import custom `.mp3`/`.wav`/`.ogg` clips decoded in pure Rust (`symphonia`) and mixed directly into the outgoing Opus stream, plus an optional local Voicemod Desktop WebSocket bridge.
-- **Screenshare, Multi-Popout Windows & OneNote-Style Whiteboard (`media_stream.rs`, `CallStage.tsx`, `WhiteboardSurface.tsx`):**
-  - Single-step compact Screenshare popover (`720p`/`1080p`/`Source`, `15`/`30`/`60` FPS) with native Linux Wayland capture (`grim`/`slurp` + `niri`) and independent **Multi-Popout Stream Windows** (`Always-on-Top`, Fit/Fill/Zoom, Fullscreen, Dock Back).
-  - Built-in **Interactive Whiteboard** with crisp white paper by default (`Blank`, `Grid`, `Ruled`, `Dots`, plus Dark Board toggle), multi-page notebook tabs, infinite pan & zoom, **Pen**, **Highlighter**, **Stroke Eraser**, **Select & Move**, **Line/Arrow/Rectangle/Ellipse** shapes, **Text Boxes**, pastel **Sticky Notes**, **Laser Pointer**, 60-step Undo/Redo, Copy to Clipboard, Save PNG, and live Pop Out sync.
-- **Bot Interactions & Server Slash Commands:**
-  - Full interactive **Bot Message Components** (Primary, Secondary, Success, Danger, and Link buttons with custom/unicode emojis, plus Select Menus) dispatched via `POST /interactions` with the live Gateway `session_id`.
-  - Instant server-specific **`/` Slash Command** autocomplete with background pre-warming, bot icons, expanded **subcommands & subcommand groups**, and choice/boolean option dropdowns.
-- **0ms-Latency Engine (SQLite + FTS5 + Virtualization):**
+- **0ms-Latency Engine, LRU Media Disk Cache & Performance Polish:**
   - Embedded `rusqlite` (`bundled` + `WAL` + `FTS5`) database (`AppData/cache.db`) with **50 ms hover prefetch**, virtualized 60 fps timelines, instant local **FTS5** search, and zero-lag localized composer input.
-- **Signature Daily-Driver Features:**
-  - **Native Desktop Voice Messages:** Record with live waveform, Pause/Resume, Preview, pure-Rust WebM→Ogg/Opus remuxing, and 1-click `.ogg` download.
-  - **Split-View Chats** (`Shift+Click`), **Local Bookmarks (`Ctrl+B`)**, **Unified Fast Inbox (`Ctrl+I`)**, **Smart Auto-Compression** (`<10 MB` non-Nitro upload), **Offline Action Queue**, **Persistent SQLite Message Logger** (crimson deleted messages with 1-click inline `×` dismiss + edit history accordions), and an opt-in `0600` IPC **Developer Terminal CLI**.
-  - **Live Visual Edit Mode (`Ctrl+Shift+E`) & Full Settings (`Ctrl+,`):** Click-to-style and drag-to-reorder directly on top of the live client, **Theme Studio**, **Two-Layer Profile Customization** (Synced Discord Profile + unlimited local overrides for yourself and any other user), and a **Modular Plugin Registry** with one-click **Vanilla Mode**.
+  - **Rust LRU Media Disk Cache (`media_cache.rs`):** Caches Discord CDN assets on disk (`AppData/media_cache/`) with a configurable **250 MB – 5 GB** limit slider and live disk usage display.
+  - **Smart Performance:** Adjacent Lightbox image preloading, `React.lazy` code-split overlays, idle tab RAM trimming, CSS `contain`/`content-visibility`, and toggleable **Auto Low-Power Mode** when unfocused.
+- **Native OS & Desktop Integration (`desktop.rs`):**
+  - Native Tauri v2 **System Tray** with unread/voice tooltip badge and quick menu (Show/Hide, Status switcher, Toggle Mute/Deafen, Quit), toggleable **Minimize / Close to Tray**, **Click-to-Jump OS Notifications**, atomic `AppData/window_state.json` window geometry persistence, `discclient://` & `discord://` deep links, configurable voice hotkeys (`Ctrl+Shift+M` / `Ctrl+Shift+D`), and native composer spellcheck toggle.
+- **Native Rust Voice Engine + DAVE v1 E2EE & Soundboard (`voice.rs`, `voicemod.rs`):**
+  - Discord Voice Gateway **v8** + modern AEAD RTP (`aead_xchacha20_poly1305_rtpsize` / `aead_aes256_gcm_rtpsize`) + **Discord DAVE v1 E2EE (OpenMLS via `davey`)**.
+  - Ultra-low-latency `cpal` + Opus 48 kHz audio pipeline with hot-swappable devices, **RNNoise (`nnnoiseless`)**, **Studio Clean Mic Boost (`0 dB` to `+18 dB`)**, **0%–400% Clean Per-User Volume Boost**, **Live Mic Test**, **Voicemod Tuna** (500,000+ community sounds, zero API keys), local `.mp3`/`.wav`/`.ogg` soundboard, and optional Voicemod Desktop bridge.
+- **Screenshare, Multi-Popout Windows & OneNote-Style Whiteboard (`media_stream.rs`, `CallStage.tsx`, `WhiteboardSurface.tsx`):**
+  - Native Linux Wayland capture (`grim`/`slurp` + `niri`) + independent **Multi-Popout Stream Windows** (`Always-on-Top`, Fit/Fill/Zoom, Fullscreen, Dock Back) and non-blocking call navigation.
+  - Built-in **OneNote-style Whiteboard** (crisp white paper default + `Blank`/`Grid`/`Ruled`/`Dots` + Dark toggle, multi-page tabs, infinite pan & zoom, Pen, Highlighter, Stroke Eraser, Select/Move, Shapes/Arrows, Text Boxes, Sticky Notes, Laser Pointer, 60-step Undo/Redo, Copy/Save PNG, and live Pop Out relay).
+- **Full Permissions Engine, Server Creation, Admin & Voice Moderation Suite (`permissions.ts`, `guild_admin.rs`, `CreateServerModal.tsx`, `ServerSettingsModal.tsx`):**
+  - Accurate BigInt guild & channel permissions engine gating all admin & moderation UI automatically.
+  - `+` **Create / Join Server** modal (starter templates + invite join) and full **Server Settings**: Overview + owner-only **Delete Server**, **Roles** CRUD + Permission Matrix + **Drag-and-Drop Hierarchy**, **Channels & Categories** CRUD + **Allow/Inherit/Deny Overwrites**, **Bans Manager**, **Audit Log Viewer**, and **Invites & Custom Emoji/Sticker Manager**.
+  - **Voice & Member Moderation:** Drag-and-drop voice user moving (`MOVE_MEMBERS`), right-click Move / Disconnect / Server Mute / Server Deafen (+ red server-muted/deafened icons), drag-and-drop channel sorting, and Kick / Ban / Timeout / Nickname actions.
+- **Multi-Account Switcher & Real Drop-In Plugin SDK (`accounts.rs`, `plugins.rs`, `sdk.ts`):**
+  - Instant multi-account switching with per-account cache isolation (`0600`).
+  - Dynamic `AppData/plugins/*.js` loader with static **Capability Badges**, error-bounded `window.DiscclientAPI` SDK, **Open Plugins Folder**, **Reload All Plugins**, and 1-click `hello-world.js` starter generator.
+- **Rich Chat, Bot Interactions & Community Parity (`community.rs`, `ForumView.tsx`, `CommunityModals.tsx`):**
+  - Interactive **Bot Message Components** (Buttons + Select Menus) and pre-warmed server **`/` Slash Commands** (subcommands, subcommand groups, bot icons, option choices).
+  - **Discord Polls**, full **Forum Channels**, **Scheduled Server Events** (+ RSVP), inline `#channel` / `:emoji:` / `@mention` autocomplete, `Shift+Click` **Multi-Message Bulk Selection** (Copy Transcript / Bulk Delete), SQLite **Local Scheduled Messages**, inline **Message Translator**, custom Gateway **Rich Presence**, **Native Desktop Voice Messages** (with 1-click `.ogg` download), **Split-View Chats**, **Bookmarks (`Ctrl+B`)**, **Unified Fast Inbox (`Ctrl+I`)**, **Persistent Message Logger** (crimson deleted messages with 1-click inline `×` dismiss), and **Live Visual Edit Mode (`Ctrl+Shift+E`)**.
+- **Data Sovereignty & Power Tools (`exporter.rs`, `PowerToolsModals.tsx`, `cli.rs`):**
+  - **Chat & DM Exporter:** Standalone styled **HTML**, **Markdown**, or **JSON** archives with optional `assets/` media bundling.
+  - **Local "Discclient Stats / Wrapped":** 100% offline 7×24 activity heatmap, top channels, and top words from `cache.db`.
+  - **1-Click Portable Backup & Restore**, **Global Command Palette (`Ctrl+Shift+P`)**, **Keyboard Shortcut Cheat Sheet (`Ctrl+/`)**, **Copy Redacted Debug Report** (strips tokens & emails), and opt-in `0600` IPC **Developer Terminal CLI**.
 
 ## Tech Stack
 
 - **Frontend:** React 19, TypeScript, Vite
 - **Backend / Core:** Rust (`cpal`, `opus`, `nnnoiseless`, `davey`, `symphonia`, `rusqlite` bundled + FTS5, `reqwest`, `tokio-tungstenite`, `flate2`, `keyring`)
-- **Desktop Framework:** Tauri v2
+- **Desktop Framework:** Tauri v2 (`tray-icon`)
 
 ## Quick Start
 
@@ -55,13 +62,4 @@ npm run tauri build
 
 ## Documentation
 
-See [DOCS.md](./DOCS.md) for the complete architecture overview, folder structure, authentication & session storage details, voice/DAVE E2EE & media stream architecture, SQLite cache & CLI reference, customization & plugin system, and Tauri commands.
-
-## Roadmap
-- [x] Settings panel, Theme & Layout Studio, Live Visual Edit Mode & modular plugin system
-- [x] Two-layer profile customization & local per-user overrides
-- [x] 0ms SQLite/FTS5 cache, offline queue, persistent logger, Split-View, bookmarks, fast inbox, desktop voice messages & opt-in CLI
-- [x] Native Rust Voice Engine (DAVE v1 E2EE, RNNoise, Studio Mic Boost), Voicemod Tuna Soundboard, Screenshare + Multi-Popouts & OneNote-style Whiteboard
-- [x] Interactive Bot Message Components & Server Slash Commands (with subcommands & choices)
-- [ ] Member list sidebar
-- [ ] Direct WebRTC remote video track decoding for multi-participant Go Live streams
+See [DOCS.md](./DOCS.md) for the complete architecture overview, folder structure, authentication & session storage details, voice/DAVE E2EE & media cache/stream architecture, permissions/admin suite, plugin SDK, exporter, SQLite cache & CLI reference, and Tauri commands.
